@@ -13,6 +13,34 @@
   const debug = /[?&]debug(=1|=true|&|$)/i.test(location.search);
   const canSubmit = !debug && location.origin === officialOrigin && typeof globalThis.crypto?.randomUUID === 'function';
   let counter;
+  let counterAttempts = 0;
+
+  function loadCounter() {
+    if (counter) return counter;
+    const path = '../chameleonjp_lab/play-start.js';
+    const attempt = counterAttempts;
+    const url = attempt === 0 ? path : path + '?galaxy-reopen=' + attempt;
+    counter = import(url).catch(error => {
+      counter = null;
+      counterAttempts = Math.min(attempt + 1, 3);
+      throw error;
+    });
+    return counter;
+  }
+
+  function restorePendingStarts() {
+    if (counter || navigator.onLine === false) return;
+    try {
+      let pending = localStorage.getItem('chameleonjp-lab:play-start-batch-used:v2') === '1';
+      for (let i = 0; !pending && i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        pending = key?.startsWith('chameleonjp-lab:play-start:v1:')
+          || key?.startsWith('chameleonjp-lab:play-start-retained:v2:')
+          || key?.startsWith('chameleonjp-lab:play-start-batch-ingress:v2:');
+      }
+      if (pending) void loadCounter().catch(() => {});
+    } catch (_) { /* Starting a game remains available without local storage. */ }
+  }
 
   function cleanName(value) {
     const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069]/gu, '');
@@ -64,8 +92,7 @@
 
   function begin(name) {
     if (!canSubmit) return null;
-    counter ??= import('../chameleonjp_lab/play-start.js');
-    void counter.then(({ recordPlayStart }) => recordPlayStart(slug)).catch(() => { counter = null; });
+    void loadCounter().then(({ recordPlayStart }) => recordPlayStart(slug)).catch(() => {});
     const run = { id: crypto.randomUUID(), name, version: clientVersion, createdAt: Date.now() };
     if (name) run.start = register(run).catch(() => null);
     return run;
@@ -149,7 +176,11 @@
   }
 
   if (canSubmit) {
-    window.addEventListener('online', () => void recover());
+    restorePendingStarts();
+    window.addEventListener('online', () => { restorePendingStarts(); void recover(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') restorePendingStarts();
+    });
     void recover();
   }
   window.GalaxyRanking = { begin, finish, cleanName, savedName, saveName, top30, playCount };
