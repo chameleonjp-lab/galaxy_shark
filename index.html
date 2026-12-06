@@ -1298,6 +1298,14 @@
     margin: 6px auto;
   }
 
+  .result-image-fallback {
+    background:#FFF3B0; border:4px solid #050508; box-shadow:4px 4px 0 #050508;
+    padding:7px; margin:0 4px 6px 0; font-weight:800;
+  }
+  .result-image-fallback p {margin:0 0 7px;}
+  .result-image-fallback a {display:inline-flex; align-items:center; min-height:44px; margin:2px 4px; color:#050508;}
+  .result-image-fallback[hidden], .result-image-fallback a[hidden] { display:none; }
+
   /* Mobile Adjustments */
   @media (max-width: 720px) {
     #hud-bl { bottom: 10px; left: 10px; width: 145px; }
@@ -1666,6 +1674,11 @@
         <button type="button" id="res-share-btn" class="act-btn share-x-btn" aria-label="Xでシェア"><svg class="x-logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg><span>シェア</span></button>
         <a class="act-btn ranking-link" href="https://chameleonjp-lab.github.io/chameleonjp_lab/ranking.html?game=galaxy_shark">ランキング</a>
       </div>
+      <section id="result-image-fallback" class="result-image-fallback" hidden>
+        <p role="status"></p>
+        <a class="act-btn" download="galaxy-shark-result.png" hidden></a>
+        <a class="act-btn" target="_blank" rel="noopener noreferrer"></a>
+      </section>
       <section class="result-ranking" aria-labelledby="ranking-heading">
         <h2 id="ranking-heading">ランキング上位30人</h2>
         <p id="ranking-board-status" role="status"></p>
@@ -1693,6 +1706,7 @@
   };
 </script>
 <script src="ranking-client.js?v=20261128-03"></script>
+<script src="result-image-share.js"></script>
 <script>
 (() => {
   'use strict';
@@ -6161,6 +6175,7 @@
         document.getElementById('hud').classList.remove('active');
         document.getElementById('clear-banner').classList.remove('active');
         document.getElementById('result-modal').classList.remove('active');
+        window.GalaxyResultShare?.clear();
         this.audio.setPaused(false);
         this.mode = 'TITLE';
         this.resetState();
@@ -6201,16 +6216,19 @@
       document.getElementById('res-retry-btn').addEventListener('click', () => {
         if (this.mode !== 'CLEAR' && this.mode !== 'GAME_OVER') return;
         document.getElementById('result-modal').classList.remove('active');
+        window.GalaxyResultShare?.clear();
         this.startNewRun();
       });
       document.getElementById('res-endless-btn').addEventListener('click', () => {
         document.getElementById('result-modal').classList.remove('active');
+        window.GalaxyResultShare?.clear();
         document.getElementById('clear-banner').classList.remove('active');
         document.getElementById('hud').classList.add('active');
         this.mode = 'PLAYING';
       });
       document.getElementById('res-title-btn').addEventListener('click', () => {
         document.getElementById('result-modal').classList.remove('active');
+        window.GalaxyResultShare?.clear();
         this.mode = 'TITLE';
         document.getElementById('hud').classList.remove('active');
         document.getElementById('title-screen').classList.remove('hidden');
@@ -7784,8 +7802,13 @@
       const shareText = isClear
         ? tx('「ギャラクシーシャーク」で銀河を制覇!! {0}・スコア {1} 点・体長 {2}', rank, formattedScore, formattedLength)
         : tx('「ギャラクシーシャーク」で体長 {0} まで巨大化!! スコア {1} 点', formattedLength, formattedScore);
-      document.getElementById('res-share-btn').onclick = () => openXShare(shareText);
+      const resultShare = window.GalaxyResultShare;
+      document.getElementById('res-share-btn').onclick = () => resultShare ? resultShare.share() : openXShare(shareText);
       document.getElementById('result-modal').classList.add('active');
+      resultShare?.prepare({
+        lang: LANG, url: SHARE_URL,
+        text: shareText + '\n#' + (IS_JA ? 'ギャラクシーシャーク' : 'GalaxyShark')
+      });
       const run = this.rankingRun;
       this.rankingRun = null;
       const result = this.rankingResult = {};
