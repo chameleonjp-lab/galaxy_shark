@@ -52,23 +52,26 @@ for(const c of [
  {name:'malformed and acknowledged receipts',denied:true,j:[{id:'broken'},{id:'batch-used',used:true}],b:[{total:1,ack:1}],count:0},
  {name:'pending receipt in durable journal',denied:true,j:[{id:stable,slug:'galaxy_shark',mode:'default',time:1,batch:true}],count:1},
  {name:'recover through outbox marker after connectivity returns',denied:true,offline:true,j:[{id:'batch-used',used:true}],b:[{total:2,ack:1}],count:1},
+ {name:'existing legacy localStorage fast path does not read IndexedDB',local:true,count:1},
+ {name:'other origins cannot resume',foreign:true,denied:true,j:[{id:stable,slug:'galaxy_shark',mode:'default',time:1,batch:true}],count:0},
  {name:'debug stays on its own',debug:true,denied:true,j:[{id:stable,slug:'galaxy_shark',mode:'default',time:1,batch:true}],count:0},
 ]){
  test(c.name,async()=>{
-  let imports=0;const events=new Map(), stores={};
+  let imports=0, probes=0, requests=0, starts=0;const events=new Map(), stores={};
   if(c.j)stores[journal]={store:'receipts',rows:c.j};
   if(c.b)stores[outbox]={store:'buckets',rows:c.b};
   const add=(name,fn)=>events.set(name,fn), online={onLine:!c.offline};
   const sandbox={
    window:{addEventListener:add}, document:{addEventListener:add,visibilityState:'visible'}, crypto:{randomUUID:()=>stable},
-   location:{origin:'https://chameleonjp-lab.github.io',search:c.debug?'?debug=1':''}, navigator:online,
-   indexedDB:indexedDBFor(stores), fetch:()=>assert.fail('home must not call ranking API'),
+   location:{origin:c.foreign?'https://example.invalid':'https://chameleonjp-lab.github.io',search:c.debug?'?debug=1':''}, navigator:online,
+   indexedDB:c.local?{open(){probes++;throw new Error('unexpected probe');}}:indexedDBFor(stores),
+   fetch(){requests++;throw new Error('unexpected request');},
    loadFixtureModule(url){
     assert.equal(url,'../chameleonjp_lab/play-start.js');imports++;
-    return Promise.resolve({recordPlayStart:()=>assert.fail('home must not count a new start')});
+    return Promise.resolve({recordPlayStart(){starts++;}});
    },
   };
-  Object.defineProperty(sandbox,'localStorage',{get(){if(c.denied)throw new Error('fixture denied');return {length:0,getItem:()=>null};}});
+  Object.defineProperty(sandbox,'localStorage',{get(){if(c.denied)throw new Error('fixture denied');return {length:0,getItem:key=>c.local&&key==='chameleonjp-lab:play-start-batch-used:v2'?'1':null};}});
   vm.runInNewContext(source,sandbox,{filename:'ranking-client.js'});
   await new Promise(r=>setImmediate(r));
   if(c.offline){
@@ -76,6 +79,6 @@ for(const c of [
    events.get('online')();events.get('visibilitychange')();events.get('online')();
    await new Promise(r=>setImmediate(r));
   }
-  assert.equal(imports,c.count);
+  assert.equal(imports,c.count);assert.equal(probes,0);assert.equal(requests,0);assert.equal(starts,0);
  });
 }
