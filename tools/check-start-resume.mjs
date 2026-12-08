@@ -52,7 +52,7 @@ for(const c of [
  {name:'malformed and acknowledged receipts',denied:true,j:[{id:'broken'},{id:'batch-used',used:true}],b:[{total:1,ack:1}],count:0},
  {name:'pending receipt in durable journal',denied:true,j:[{id:stable,slug:'galaxy_shark',mode:'default',time:1,batch:true}],count:1},
  {name:'recover through outbox marker after connectivity returns',denied:true,offline:true,j:[{id:'batch-used',used:true}],b:[{total:2,ack:1}],count:1},
- {name:'existing legacy localStorage fast path does not read IndexedDB',local:true,count:1},
+ {name:'existing legacy flag skips shared-journal probes, but checks the game backup',local:true,count:1},
  {name:'other origins cannot resume',foreign:true,denied:true,j:[{id:stable,slug:'galaxy_shark',mode:'default',time:1,batch:true}],count:0},
  {name:'debug stays on its own',debug:true,denied:true,j:[{id:stable,slug:'galaxy_shark',mode:'default',time:1,batch:true}],count:0},
 ]){
@@ -64,7 +64,7 @@ for(const c of [
   const sandbox={
    window:{addEventListener:add}, document:{addEventListener:add,visibilityState:'visible'}, crypto:{randomUUID:()=>stable},
    location:{origin:c.foreign?'https://example.invalid':'https://chameleonjp-lab.github.io',search:c.debug?'?debug=1':''}, navigator:online,
-   indexedDB:c.local?{open(){probes++;throw new Error('unexpected probe');}}:indexedDBFor(stores),
+   indexedDB:c.local?{open(name){assert.equal(name,'chameleonjp-lab:pre-client-start-backup:v1:galaxy_shark');probes++;return indexedDBFor(stores).open(name);}}:indexedDBFor(stores),
    fetch(){requests++;throw new Error('unexpected request');},
    loadFixtureModule(url){
     assert.equal(url,'../chameleonjp_lab/play-start.js');imports++;
@@ -79,6 +79,97 @@ for(const c of [
    events.get('online')();events.get('visibilitychange')();events.get('online')();
    await new Promise(r=>setImmediate(r));
   }
-  assert.equal(imports,c.count);assert.equal(probes,0);assert.equal(requests,0);assert.equal(starts,0);
+  assert.equal(imports,c.count);assert.equal(probes,c.local?1:0);assert.equal(requests,0);assert.equal(starts,0);
  });
 }
+
+test('queued guest start survives failed import and next document without changing its identity', async () => {
+  const entries = new Map();
+  const seen = [];
+  let online = false;
+  let imports = 0;
+  const timestamp = Date.parse('2026-12-07T14:59:59Z');
+  function open() {
+    class Clock extends Date { static now() { return timestamp + (online ? 2000 : 0); } }
+    const recordPlayStart = Object.assign(() => assert.fail('unstable legacy call'), {
+      batchOnlyProtocol: 1,
+      durable: async (slug, data) => {
+        seen.push([slug, ...Object.values(data)]);
+        return true;
+      },
+    });
+    const context = {
+      Date: Clock,
+      location: { origin: 'https://chameleonjp-lab.github.io', search: '' },
+      navigator: { onLine: true }, crypto: { randomUUID: () => stable },
+      window: { addEventListener() {} }, document: { addEventListener() {} },
+      indexedDB: indexedDBFor({}),
+      localStorage: {
+        get length() { return entries.size; },
+        key: i => [...entries.keys()][i],
+        getItem: k => entries.get(k) ?? null,
+        setItem: (k, v) => entries.set(k, v),
+        removeItem: k => entries.delete(k),
+      },
+      loadFixtureModule: async () => {
+        imports++;
+        if (!online) throw Error('module offline');
+        return {recordPlayStart};
+      },
+      fetch: () => assert.fail('external network forbidden'),
+    };
+    vm.runInNewContext(source, context);
+    return context.window.GalaxyRanking;
+  }
+  open().begin('');
+  await new Promise(r => setImmediate(r));
+  assert.equal(imports, 1);
+  assert.equal(entries.size, 1);
+  online = true;
+  open();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(seen, [['galaxy_shark', stable, timestamp, true]]);
+  assert.equal(entries.size, 0);
+  open();
+  await new Promise(r => setImmediate(r));
+  assert.equal(seen.length, 1);
+});
+
+test('recovery in the same tab can import again after more than three failures', async () => {
+  const entries = new Map();
+  const events = new Map();
+  const attempted = [];
+  let saved = 0;
+  const recordPlayStart = Object.assign(() => assert.fail('unstable call'), {
+    batchOnlyProtocol: 1,
+    durable: async () => { saved++; return true; },
+  });
+  const context = {
+    location: { origin: 'https://chameleonjp-lab.github.io', search: '' },
+    navigator: { onLine: true }, crypto: {randomUUID: () => stable},
+    window: { addEventListener: (k, fn) => events.set(k, fn) }, document: {addEventListener() {}},
+    indexedDB: indexedDBFor({}),
+    localStorage: {
+      get length() { return entries.size; },
+      key: i => [...entries.keys()][i],
+      getItem: k => entries.get(k) ?? null,
+      setItem: (k, v) => entries.set(k, v),
+      removeItem: k => entries.delete(k),
+    },
+    loadFixtureModule: async url => {
+      assert.ok(!attempted.includes(url), 'a failed URL remains cached');
+      attempted.push(url);
+      if (attempted.length <= 5) throw Error('module unavailable');
+      return {recordPlayStart};
+    },
+    fetch: () => assert.fail('external network forbidden'),
+  };
+  const tick = () => new Promise(r => setImmediate(r));
+  vm.runInNewContext(source, context);
+  context.window.GalaxyRanking.begin('');
+  await tick();
+  for (let i = 0; i < 5; i++) { events.get('pageshow')(); await tick(); }
+  assert.equal(saved, 1);
+  assert.equal(attempted.length, 6);
+  assert.equal(entries.size, 0);
+});
