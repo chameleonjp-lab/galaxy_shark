@@ -43,12 +43,13 @@
     // ブラウザの言語タグ → 対応言語（ほかの作品と同じ規則）
     function fromLocale(tag) {
       if (typeof tag !== 'string') return null;
-      var parts = tag.trim().toLowerCase().replace(/_/g, '-').split('-');
-      var base = parts[0];
+      var locale;
+      try { locale = new Intl.Locale(tag.trim().replace(/_/g, '-')); }
+      catch (e) { return null; }
+      var base = locale.language;
       if (base === 'zh') {
-        if (parts.indexOf('hant') >= 0) return 'zh-Hant';
-        if (parts.indexOf('hans') >= 0) return 'zh-Hans';
-        return (parts.indexOf('tw') >= 0 || parts.indexOf('hk') >= 0 || parts.indexOf('mo') >= 0) ? 'zh-Hant' : 'zh-Hans';
+        if (locale.script) return locale.script === 'Hant' ? 'zh-Hant' : 'zh-Hans';
+        return ['TW', 'HK', 'MO'].indexOf(locale.region) >= 0 ? 'zh-Hant' : 'zh-Hans';
       }
       if (base === 'pt') return 'pt-BR';
       return isSupported(base) ? base : null;
