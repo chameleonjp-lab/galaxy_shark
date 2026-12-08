@@ -4,6 +4,9 @@ import { createRequire } from 'node:module';
 const { chromium }=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE??'playwright');
 const raw=await readFile(new URL('../ranking-client.js',import.meta.url),'utf8');
 assert.ok(raw.includes('const GALAXY_BATCH_CANDIDATE = false'));
+// Use the exact prior adapter when supplied; the default models its v1-only scan.
+const legacyReader=process.env.LEGACY_FIXTURE ? await readFile(process.env.LEGACY_FIXTURE,'utf8') : raw.replace("await backup.list('chameleonjp-lab:pre-client-start:v')","await backup.list(preStartPrefix)")
+ .replace("if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;","if (!key?.startsWith(preStartPrefix)) continue;");
 const pilot=raw.replace('const GALAXY_BATCH_CANDIDATE = false','const GALAXY_BATCH_CANDIDATE = true');
 const origin='https://chameleonjp-lab.github.io', at=Date.parse('2026-12-07T14:59:59Z');
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH,args:['--no-sandbox']});
@@ -23,7 +26,7 @@ try{
    if(u.pathname==='/galaxy_shark/')return r.fulfill({contentType:'text/html',body:'<script src="ranking-client.js"></script>'});
    if(u.pathname==='/galaxy_shark/ranking-client.js'){
      const from=new URL(r.request().headers().referer??origin);
-     return r.fulfill({contentType:'text/javascript',body:from.searchParams.has('pilot')?pilot:raw});
+     return r.fulfill({contentType:'text/javascript',body:from.searchParams.has('pilot')?pilot:from.searchParams.has('legacy')?legacyReader:raw});
    }
    if(u.pathname==='/chameleonjp_lab/play-start.js')return allow?r.fulfill({contentType:'text/javascript',body:`
     export function recordPlayStart(){throw Error('unsafe call');}
@@ -48,6 +51,12 @@ try{
  const [saved]=await rows(first);await first.close();
  assert.equal(saved.startedAt,at);assert.equal(saved.mode,'default');
  allow=true;
+ const oldTab=await open('?legacy');
+ await oldTab.evaluate(()=>new Promise(requestAnimationFrame));
+ await new Promise(r=>setTimeout(r,160));
+ assert.deepEqual(await oldTab.evaluate(()=>window.seen),[]);
+ assert.deepEqual(await rows(oldTab),[saved]);
+ await oldTab.close();
  const next=await open('?off');
  await next.evaluate(()=>localStorage.setItem('sibling-save-fixture','untouched'));
  await next.waitForFunction(()=>window.seen.length>=1);
