@@ -98,6 +98,149 @@
       }).catch(() => {}).finally(() => { pendingStartProbe = undefined; });
   }
 
+  // Keep the exact legacy-owned start before attempting a dynamic import.
+  // The ranking receipt is intentionally a separate, unchanged contract.
+  const preStartPrefix = 'chameleonjp-lab:pre-client-start:v1:galaxy_shark:';
+  const bufferedStarts = new Map();
+  const backupWrites = new Map();
+  // This database contains only fixed start UUIDs/timestamps. No ranking data.
+  function createStartBackup(host, slug) {
+    let factory;
+    try { factory = host.indexedDB; } catch { return undefined; }
+    if (!factory) return undefined;
+    const databaseName = 'chameleonjp-lab:pre-client-start-backup:v1:' + slug;
+    const storeName = 'receipts';
+    const open = create => new Promise((resolve, reject) => {
+      const req = create ? factory.open(databaseName, 1) : factory.open(databaseName);
+      let blocked = false;
+      req.onblocked = () => { blocked = true; reject(Error('start backup blocked')); };
+      req.onerror = () => reject(req.error);
+      req.onupgradeneeded = () => {
+        if (!create) { req.transaction.abort(); return; }
+        if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
+      };
+      req.onsuccess = () => { if (blocked) req.result.close(); else resolve(req.result); };
+    });
+    async function transact(mode, apply, create = false) {
+      const db = await open(create);
+      try {
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(storeName, mode);
+          const store = tx.objectStore(storeName);
+          let value;
+          tx.onabort = () => reject(tx.error ?? Error('start backup aborted'));
+          tx.oncomplete = () => resolve(value);
+          apply(store, v => { value = v; });
+        });
+      } finally { db.close(); }
+    }
+    return {
+      put(key, raw) {
+        return transact('readwrite', store => {
+          const req = store.get(key);
+          // A duplicate or raced request never overwrites the original value.
+          req.onsuccess = () => {
+            if (req.result === undefined) store.add(raw, key);
+            else if (req.result !== raw) store.transaction.abort();
+          };
+        }, true);
+      },
+      list(prefix) {
+        return transact('readonly', (store, result) => {
+          const rows = [];
+          const req = store.openCursor(host.IDBKeyRange.bound(prefix, prefix + '\uffff'));
+          req.onsuccess = () => {
+            const c = req.result;
+            if (!c) { result(rows); return; }
+            rows.push({key:c.key, raw:c.value});
+            c.continue();
+          };
+        });
+      },
+      removeIfEqual(key, raw) {
+        return transact('readwrite', store => {
+          const req = store.get(key);
+          req.onsuccess = () => { if (req.result === raw) store.delete(key); };
+        });
+      },
+    };
+  }
+
+  const backup = createStartBackup(globalThis, slug);
+  let handingOff, dirty = false;
+
+  function saveBufferedStarts() {
+    for (const [key, raw] of bufferedStarts) {
+      try {
+        if (localStorage.getItem(key) === null) localStorage.setItem(key, raw);
+        if (localStorage.getItem(key) === raw) bufferedStarts.delete(key);
+      } catch { /* Keep the same receipt in this tab if storage is unavailable. */ }
+      if (backup && bufferedStarts.has(key) && !backupWrites.has(key)) {
+        const writing = backup.put(key, raw).then(() => {
+          if (bufferedStarts.get(key) === raw) bufferedStarts.delete(key);
+        }).catch(() => {}).finally(() => backupWrites.delete(key));
+        backupWrites.set(key, writing);
+      }
+    }
+  }
+  async function queuedStarts() {
+    await Promise.all([...backupWrites.values()]);
+    const queue = new Map(bufferedStarts);
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key?.startsWith(preStartPrefix)) continue;
+        const raw = localStorage.getItem(key);
+        if (!queue.has(key)) queue.set(key, raw);
+        else if (queue.get(key) !== raw) queue.delete(key);
+      }
+    } catch {}
+    if (backup) {
+      try {
+        for (const {key, raw} of await backup.list(preStartPrefix)) {
+          if (!queue.has(key)) queue.set(key, raw);
+          else if (queue.get(key) !== raw) queue.delete(key);
+        }
+      } catch {}
+    }
+    return [...queue].flatMap(([key, raw]) => {
+      try {
+        const row = JSON.parse(raw);
+        return row?.slug === slug && journalUuid.test(row.id) && key === preStartPrefix + row.id &&
+          Number.isSafeInteger(row.startedAt) && row.startedAt >= 0 ? [{key, raw, row}] : [];
+      } catch { return []; }
+    });
+  }
+  function handOffStarts() {
+    if (!canSubmit) return;
+    saveBufferedStarts();
+    if (handingOff) { dirty = true; return handingOff; }
+    if (navigator.onLine === false) return;
+    handingOff = (async () => {
+      do {
+        dirty = false;
+        const queued = await queuedStarts();
+        if (!queued.length || navigator.onLine === false) break;
+        const {recordPlayStart} = await loadCounter();
+        if (recordPlayStart?.batchOnlyProtocol !== 1 || typeof recordPlayStart.durable !== 'function') {
+          counter = null;
+          counterAttempts = Math.min(counterAttempts + 1, 3);
+          break;
+        }
+        for (const {key, raw, row} of queued) {
+          try {
+            const accepted = await recordPlayStart.durable(slug, {id:row.id, startedAt:row.startedAt, legacyOwned:true});
+            if (accepted !== true) continue;
+            if (bufferedStarts.get(key) === raw) bufferedStarts.delete(key);
+            if (backup) await backup.removeIfEqual(key, raw).catch(() => {});
+            if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+          } catch { /* Leave this receipt queued and try independent receipts. */ }
+        }
+      } while (dirty);
+    })().catch(() => {}).finally(() => { handingOff = undefined; });
+    return handingOff;
+  }
+
   function cleanName(value) {
     const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069]/gu, '');
     return Array.from(text.trim()).slice(0, 20).join('').trimEnd();
@@ -148,7 +291,9 @@
 
   function begin(name) {
     if (!canSubmit) return null;
-    void loadCounter().then(({ recordPlayStart }) => recordPlayStart(slug)).catch(() => {});
+    const id = crypto.randomUUID();
+    bufferedStarts.set(preStartPrefix + id, JSON.stringify({id, slug, startedAt:Date.now()}));
+    void handOffStarts();
     const run = { id: crypto.randomUUID(), name, version: clientVersion, createdAt: Date.now() };
     if (name) run.start = register(run).catch(() => null);
     return run;
@@ -233,9 +378,11 @@
 
   if (canSubmit) {
     restorePendingStarts();
-    window.addEventListener('online', () => { restorePendingStarts(); void recover(); });
+    void handOffStarts();
+    window.addEventListener('online', () => { restorePendingStarts(); void handOffStarts(); void recover(); });
+    window.addEventListener('pageshow', () => { void handOffStarts(); });
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') restorePendingStarts();
+      if (document.visibilityState === 'visible') { restorePendingStarts(); void handOffStarts(); }
     });
     void recover();
   }
