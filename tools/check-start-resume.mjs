@@ -173,3 +173,50 @@ test('recovery in the same tab can import again after more than three failures',
   assert.equal(attempted.length, 6);
   assert.equal(entries.size, 0);
 });
+
+
+test('staged starts never become legacy, even after the flag is rolled back', async()=>{
+ const date=Date.parse('2026-12-07T14:59:59Z');
+ const v1='chameleonjp-lab:pre-client-start:v1:galaxy_shark:';
+ const v2='chameleonjp-lab:pre-client-start:v2:galaxy_shark:';
+ const prior='ab150000-4321-4abc-8abc-012345678902';
+ const other='ab150000-4321-4abc-8abc-012345678903';
+ const sibling='unrelated-adventure-save';
+ const entries=new Map([[v1+prior,JSON.stringify({id:prior,slug:'galaxy_shark',startedAt:date-10})],[sibling,'checkpoint']]);
+ const seen=[];
+ let permitBatch=false;
+ let uuidIndex=0;
+ function open(pilot){
+   const sandbox={
+     Date:class extends Date{static now(){return date;}},
+     location:{origin:'https://chameleonjp-lab.github.io',search:''},navigator:{onLine:true},
+     crypto:{randomUUID:()=>[stable,other][uuidIndex++]},
+     window:{addEventListener(){}},document:{addEventListener(){}},indexedDB:indexedDBFor({}),
+     localStorage:{get length(){return entries.size;},key:i=>[...entries.keys()][i],getItem:k=>entries.get(k)??null,setItem:(k,v)=>entries.set(k,v),removeItem:k=>entries.delete(k)},
+     loadFixtureModule:async()=>({recordPlayStart:Object.assign(()=>assert.fail('unexpected non-durable transfer'),{
+       batchOnlyProtocol:1,durable:async(slug,o)=>{seen.push([slug,JSON.parse(JSON.stringify(o))]);return !o.requireBatch||permitBatch;}
+     })}),
+     fetch:()=>assert.fail('must stay isolated')
+   };
+   const code=pilot?source.replace('const GALAXY_BATCH_CANDIDATE = false','const GALAXY_BATCH_CANDIDATE = true'):source;
+   vm.runInNewContext(code,sandbox);
+   return sandbox.window.GalaxyRanking;
+ }
+ const wait=()=>new Promise(r=>setImmediate(r));
+ open(true).begin('');
+ await wait();
+ const batch=['galaxy_shark',{id:stable,startedAt:date,mode:'default',requireBatch:true}];
+ assert.ok(seen.some(x=>x[1].id===prior&&x[1].legacyOwned&&!x[1].requireBatch));
+ const tried=seen.filter(x=>x[1].id===stable);
+ assert.ok(tried.length>=1);
+ assert.deepEqual(tried,tried.map(()=>batch));
+ assert.ok(entries.has(v2+stable));
+ assert.equal(entries.has(v1+stable),false);
+ assert.equal(entries.get(sibling),'checkpoint');
+ permitBatch=true;
+ open(false);
+ await wait();
+ assert.deepEqual(seen.filter(x=>x[1].id===stable),[...tried,batch]);
+ assert.equal(entries.has(v2+stable),false);
+ assert.equal(entries.get(sibling),'checkpoint');
+});
