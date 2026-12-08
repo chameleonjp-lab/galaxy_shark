@@ -100,6 +100,8 @@
       }).catch(() => {}).finally(() => { pendingStartProbe = undefined; });
   }
 
+  const GALAXY_BATCH_CANDIDATE = false;
+  const preBatchPrefix = 'chameleonjp-lab:pre-client-start:v2:galaxy_shark:';
   // Keep the exact legacy-owned start before attempting a dynamic import.
   // The ranking receipt is intentionally a separate, unchanged contract.
   const preStartPrefix = 'chameleonjp-lab:pre-client-start:v1:galaxy_shark:';
@@ -191,7 +193,7 @@
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (!key?.startsWith(preStartPrefix)) continue;
+        if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
         const raw = localStorage.getItem(key);
         if (!queue.has(key)) queue.set(key, raw);
         else if (queue.get(key) !== raw) queue.delete(key);
@@ -199,7 +201,7 @@
     } catch {}
     if (backup) {
       try {
-        for (const {key, raw} of await backup.list(preStartPrefix)) {
+        for (const {key, raw} of await backup.list('chameleonjp-lab:pre-client-start:v')) {
           if (!queue.has(key)) queue.set(key, raw);
           else if (queue.get(key) !== raw) queue.delete(key);
         }
@@ -208,8 +210,12 @@
     return [...queue].flatMap(([key, raw]) => {
       try {
         const row = JSON.parse(raw);
-        return row?.slug === slug && journalUuid.test(row.id) && key === preStartPrefix + row.id &&
-          Number.isSafeInteger(row.startedAt) && row.startedAt >= 0 ? [{key, raw, row}] : [];
+        const batch = key === preBatchPrefix + row?.id;
+        if (!row || row.slug !== slug || !journalUuid.test(row.id) ||
+          !Number.isSafeInteger(row.startedAt) || row.startedAt < 0 ||
+          (batch ? row.mode !== 'default' || queue.has(preStartPrefix + row.id)
+                 : key !== preStartPrefix + row.id || queue.has(preBatchPrefix + row.id))) return [];
+        return [{key, raw, row, batch}];
       } catch { return []; }
     });
   }
@@ -229,9 +235,11 @@
           counterAttempts += 1;
           break;
         }
-        for (const {key, raw, row} of queued) {
+        for (const {key, raw, row, batch} of queued) {
           try {
-            const accepted = await recordPlayStart.durable(slug, {id:row.id, startedAt:row.startedAt, legacyOwned:true});
+            const accepted = await recordPlayStart.durable(slug, batch
+              ? {id:row.id, startedAt:row.startedAt, mode:row.mode, requireBatch:true}
+              : {id:row.id, startedAt:row.startedAt, legacyOwned:true});
             if (accepted !== true) continue;
             if (bufferedStarts.get(key) === raw) bufferedStarts.delete(key);
             if (backup) await backup.removeIfEqual(key, raw).catch(() => {});
@@ -294,7 +302,9 @@
   function begin(name) {
     if (!canSubmit) return null;
     const id = crypto.randomUUID();
-    bufferedStarts.set(preStartPrefix + id, JSON.stringify({id, slug, startedAt:Date.now()}));
+    const receipt = {id, slug, startedAt:Date.now()};
+    if (GALAXY_BATCH_CANDIDATE) receipt.mode = 'default';
+    bufferedStarts.set((GALAXY_BATCH_CANDIDATE ? preBatchPrefix : preStartPrefix) + id, JSON.stringify(receipt));
     void handOffStarts();
     const run = { id: crypto.randomUUID(), name, version: clientVersion, createdAt: Date.now() };
     if (name) run.start = register(run).catch(() => null);
