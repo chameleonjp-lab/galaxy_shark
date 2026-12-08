@@ -22,7 +22,9 @@
     const url = attempt === 0 ? path : path + '?galaxy-reopen=' + attempt;
     counter = import(url).catch(error => {
       counter = null;
-      counterAttempts = Math.min(attempt + 1, 3);
+      // Failed imports can stay cached for this document. Only lifecycle or
+      // new starts schedule a fresh import; there is no polling loop.
+      counterAttempts = attempt + 1;
       throw error;
     });
     return counter;
@@ -224,7 +226,7 @@
         const {recordPlayStart} = await loadCounter();
         if (recordPlayStart?.batchOnlyProtocol !== 1 || typeof recordPlayStart.durable !== 'function') {
           counter = null;
-          counterAttempts = Math.min(counterAttempts + 1, 3);
+          counterAttempts += 1;
           break;
         }
         for (const {key, raw, row} of queued) {

@@ -134,3 +134,42 @@ test('queued guest start survives failed import and next document without changi
   await new Promise(r => setImmediate(r));
   assert.equal(seen.length, 1);
 });
+
+test('recovery in the same tab can import again after more than three failures', async () => {
+  const entries = new Map();
+  const events = new Map();
+  const attempted = [];
+  let saved = 0;
+  const recordPlayStart = Object.assign(() => assert.fail('unstable call'), {
+    batchOnlyProtocol: 1,
+    durable: async () => { saved++; return true; },
+  });
+  const context = {
+    location: { origin: 'https://chameleonjp-lab.github.io', search: '' },
+    navigator: { onLine: true }, crypto: {randomUUID: () => stable},
+    window: { addEventListener: (k, fn) => events.set(k, fn) }, document: {addEventListener() {}},
+    indexedDB: indexedDBFor({}),
+    localStorage: {
+      get length() { return entries.size; },
+      key: i => [...entries.keys()][i],
+      getItem: k => entries.get(k) ?? null,
+      setItem: (k, v) => entries.set(k, v),
+      removeItem: k => entries.delete(k),
+    },
+    loadFixtureModule: async url => {
+      assert.ok(!attempted.includes(url), 'a failed URL remains cached');
+      attempted.push(url);
+      if (attempted.length <= 5) throw Error('module unavailable');
+      return {recordPlayStart};
+    },
+    fetch: () => assert.fail('external network forbidden'),
+  };
+  const tick = () => new Promise(r => setImmediate(r));
+  vm.runInNewContext(source, context);
+  context.window.GalaxyRanking.begin('');
+  await tick();
+  for (let i = 0; i < 5; i++) { events.get('pageshow')(); await tick(); }
+  assert.equal(saved, 1);
+  assert.equal(attempted.length, 6);
+  assert.equal(entries.size, 0);
+});
