@@ -269,3 +269,27 @@ test('conflicting copies on one route cannot expose the alternate route', async 
  assert.deepEqual(Array.from(out,({row,batch})=>[row.id,row.startedAt,batch]),[[other,62,true]]);
  assert.equal(local.size,3,'this check must not delete any source copy');
 });
+
+test('a readable local store that fails partway through must be re-read before handing off', async () => {
+ const slug='galaxy_shark', short='chameleonjp-lab:pre-client-start:';
+ const v1=short+'v1:'+slug+':', v2=short+'v2:'+slug+':';
+ const other='ab150000-4321-4abc-8abc-012345678903';
+ const row=(id,mode)=>JSON.stringify({slug,id,startedAt:42,...(mode?{mode}:{})});
+ const queue=source.slice(source.indexOf('  async function queuedStarts()'),source.indexOf('  function handOffStarts()'));
+ const local=new Map([[v1+stable,row(stable)],[v2+stable,row(stable,'default')]]);
+ let interrupt=true;
+ const sandbox={
+   backupWrites:new Map(),bufferedStarts:new Map(),preStartPrefix:v1,preBatchPrefix:v2,slug,
+   localStorage:{get length(){return local.size},key:i=>[...local.keys()][i],getItem:k=>{
+    if(interrupt&&k===v2+stable) throw Error('fixture local snapshot interrupted');
+    return local.get(k)??null;
+   }},
+   backup:{list:async()=>[{key:v2+other,raw:row(other,'default')}]},
+   journalUuid:/^[0-9a-f-]{36}$/i,
+ };
+ assert.deepEqual(Array.from(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox)),[]);
+ interrupt=false;
+ const after=await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox);
+ assert.deepEqual(Array.from(after,({row})=>row.id),[other]);
+ assert.equal(local.size,2);
+});
