@@ -220,3 +220,52 @@ test('staged starts never become legacy, even after the flag is rolled back', as
  assert.equal(entries.has(v2+stable),false);
  assert.equal(entries.get(sibling),'checkpoint');
 });
+
+test('an unread start backup never silently picks one receipt route', async () => {
+ const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
+ const values = new Map([[key,JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42})]]);
+ const events = new Map(), seen=[];
+ let unavailable = true;
+ const indexedDB = {open(name){
+   if (!unavailable) return indexedDBFor({}).open(name);
+   const request={error:new Error('fixture transient read failure')};
+   queueMicrotask(()=>request.onerror());
+   return request;
+ }};
+ const sandbox={
+   location:{origin:'https://chameleonjp-lab.github.io',search:''}, navigator:{onLine:true}, indexedDB, crypto:{randomUUID:()=>stable},
+   window:{addEventListener:(k,fn)=>events.set(k,fn)},document:{addEventListener(){}},
+   localStorage:{get length(){return values.size},key:i=>[...values.keys()][i],getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},
+   loadFixtureModule:async()=>({recordPlayStart:Object.assign(()=>assert.fail('non-durable receipt path'),{
+     batchOnlyProtocol:1,durable:async(_,data)=>{seen.push(data.id);return true;},
+   })}),
+   fetch:()=>assert.fail('must stay isolated'),
+ };
+ vm.runInNewContext(source,sandbox);
+ await new Promise(r=>setImmediate(r));
+ assert.deepEqual(seen,[]);
+ assert.ok(values.has(key));
+ unavailable=false;
+ events.get('pageshow')();
+ await new Promise(r=>setImmediate(r));
+ assert.deepEqual(seen,[stable]);
+ assert.equal(values.size,0);
+});
+
+test('conflicting copies on one route cannot expose the alternate route', async () => {
+ const slug='galaxy_shark';
+ const v1='chameleonjp-lab:pre-client-start:v1:'+slug+':',v2='chameleonjp-lab:pre-client-start:v2:'+slug+':';
+ const other='ab150000-4321-4abc-8abc-012345678903';
+ const make=(id,startedAt,mode)=>JSON.stringify({slug,id,startedAt,...(mode?{mode}:{})});
+ const readQueue=source.slice(source.indexOf('  async function queuedStarts()'),source.indexOf('  function handOffStarts()'));
+ const local=new Map([[v1+stable,make(stable,52)],[v2+stable,make(stable,42,'default')],[v2+other,make(other,62,'default')]]);
+ const x=vm.runInNewContext(readQueue+'\nqueuedStarts()',{
+   backupWrites:new Map(),bufferedStarts:new Map([[v1+stable,make(stable,42)]]),preStartPrefix:v1,preBatchPrefix:v2,slug,
+   localStorage:{get length(){return local.size},key:i=>[...local.keys()][i],getItem:k=>local.get(k)??null},
+   backup:{list:async()=>[]},
+   journalUuid:/^[0-9a-f-]{36}$/i,
+ });
+ const out=await x;
+ assert.deepEqual(Array.from(out,({row,batch})=>[row.id,row.startedAt,batch]),[[other,62,true]]);
+ assert.equal(local.size,3,'this check must not delete any source copy');
+});
