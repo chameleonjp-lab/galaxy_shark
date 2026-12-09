@@ -107,6 +107,7 @@
   const preStartPrefix = 'chameleonjp-lab:pre-client-start:v1:galaxy_shark:';
   const bufferedStarts = new Map();
   const backupWrites = new Map();
+  const emptyBackup = Symbol('empty start backup');
   // This database contains only fixed start UUIDs/timestamps. No ranking data.
   function createStartBackup(host, slug) {
     let factory;
@@ -120,7 +121,7 @@
       req.onblocked = () => { blocked = true; reject(Error('start backup blocked')); };
       req.onerror = () => reject(req.error);
       req.onupgradeneeded = () => {
-        if (!create) { req.transaction.abort(); return; }
+        if (!create) { reject(emptyBackup); req.transaction.abort(); return; }
         if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
       };
       req.onsuccess = () => { if (blocked) req.result.close(); else resolve(req.result); };
@@ -159,7 +160,7 @@
             rows.push({key:c.key, raw:c.value});
             c.continue();
           };
-        });
+        }).catch(error => { if (error === emptyBackup) return []; throw error; });
       },
       removeIfEqual(key, raw) {
         return transact('readwrite', store => {
@@ -190,22 +191,35 @@
   async function queuedStarts() {
     await Promise.all([...backupWrites.values()]);
     const queue = new Map(bufferedStarts);
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
-        const raw = localStorage.getItem(key);
-        if (!queue.has(key)) queue.set(key, raw);
-        else if (queue.get(key) !== raw) queue.delete(key);
+    const conflicts = new Set();
+    function remember(key, raw) {
+      if (conflicts.has(key)) return;
+      if (!queue.has(key)) queue.set(key, raw);
+      else if (queue.get(key) !== raw) {
+        conflicts.add(key);
+        queue.delete(key);
       }
-    } catch {}
+    }
+    let storage;
+    try { storage = globalThis.localStorage; } catch { /* IDB-only environment. */ }
+    if (storage) {
+      try {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
+          remember(key, storage.getItem(key));
+        }
+      } catch { return []; } // An incomplete enumeration can hide the alternate route.
+    }
     if (backup) {
       try {
         for (const {key, raw} of await backup.list('chameleonjp-lab:pre-client-start:v')) {
-          if (!queue.has(key)) queue.set(key, raw);
-          else if (queue.get(key) !== raw) queue.delete(key);
+          if (key?.startsWith(preStartPrefix) || key?.startsWith(preBatchPrefix)) remember(key, raw);
         }
-      } catch {}
+      } catch {
+        // The unread backup may own this ID on the other route; keep both copies.
+        return [];
+      }
     }
     return [...queue].flatMap(([key, raw]) => {
       try {
@@ -213,8 +227,9 @@
         const batch = key === preBatchPrefix + row?.id;
         if (!row || row.slug !== slug || !journalUuid.test(row.id) ||
           !Number.isSafeInteger(row.startedAt) || row.startedAt < 0 ||
-          (batch ? row.mode !== 'default' || queue.has(preStartPrefix + row.id)
-                 : key !== preStartPrefix + row.id || queue.has(preBatchPrefix + row.id))) return [];
+          (batch ? row.mode !== 'default' : key !== preStartPrefix + row.id)) return [];
+        const other = (batch ? preStartPrefix : preBatchPrefix) + row.id;
+        if (queue.has(other) || conflicts.has(other)) return [];
         return [{key, raw, row, batch}];
       } catch { return []; }
     });
