@@ -200,14 +200,17 @@
         queue.delete(key);
       }
     }
-    try {
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
-        const raw = localStorage.getItem(key);
-        remember(key, raw);
-      }
-    } catch {}
+    let storage;
+    try { storage = globalThis.localStorage; } catch { /* IDB-only environment. */ }
+    if (storage) {
+      try {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
+          remember(key, storage.getItem(key));
+        }
+      } catch { return []; } // An incomplete enumeration can hide the alternate route.
+    }
     if (backup) {
       try {
         for (const {key, raw} of await backup.list('chameleonjp-lab:pre-client-start:v')) {
