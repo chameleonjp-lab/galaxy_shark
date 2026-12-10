@@ -66,6 +66,16 @@ try {
   await until(()=>next.evaluate(()=>window.seen.length===1),'reopening did not hand off the original start');
   assert.deepEqual(await next.evaluate(()=>window.seen),[['galaxy_shark',{id:start.id,startedAt:start.startedAt,legacyOwned:true}]]);
   await until(async()=>(await rows(next)).length===0,'accepted start did not get cleared');
+  await next.reload();
+  await next.locator('#play-btn').waitFor();
+  assert.deepEqual(await next.evaluate(()=>window.seen),[],'reloading an empty queue cannot replay the old start');
+  await next.locator('#play-btn').click();
+  await next.locator('#hud.active').waitFor();
+  await until(()=>next.evaluate(()=>window.seen.length===1),'a fresh game did not hand off exactly one start');
+  const [[slug, second]]=await next.evaluate(()=>window.seen);
+  assert.equal(slug,'galaxy_shark');
+  assert.notEqual(second.id,start.id);
+  assert.equal(second.legacyOwned,true);
   assert.deepEqual(unexpected,[],'anonymous play cannot send a named score or start update to the mock API');
   console.log(engine+': game start saved once and recovered with original ID/time after closing during a module outage');
 } finally {
