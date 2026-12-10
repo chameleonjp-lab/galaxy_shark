@@ -81,22 +81,62 @@
       &&row.total>row.ack&&!row.terminal);
   }
 
-  let pendingStartProbe;
+  let pendingStartProbe, sharedRecoveryTimer, sharedRetryAt = 0, sharedFailures = 0, sharedPendingProof = false;
+  function armSharedRecovery() {
+    if (typeof setTimeout !== 'function' || sharedRecoveryTimer !== undefined ||
+        navigator.onLine === false || document.visibilityState === 'hidden') return;
+    sharedRecoveryTimer = setTimeout(() => {
+      sharedRecoveryTimer = undefined;
+      restorePendingStarts();
+    }, Math.max(0, Math.max(sharedRetryAt, retryAt) - Date.now()));
+  }
+  function resumeSharedCounter(provenPending) {
+    sharedPendingProof ||= provenPending;
+    void loadCounter().then(() => {
+      sharedPendingProof = false;
+      sharedRetryAt = sharedFailures = 0;
+      if (sharedRecoveryTimer !== undefined) {
+        clearTimeout(sharedRecoveryTimer);
+        sharedRecoveryTimer = undefined;
+      }
+    }).catch(async () => {
+      // A historic marker alone does not warrant repeat requests. Recheck
+      // the stored journal before scheduling another network attempt.
+      if (typeof setTimeout !== 'function') return;
+      if (!sharedPendingProof) sharedPendingProof = !!await hasPendingPlayStartJournal().catch(() => false);
+      if (!sharedPendingProof || counter) return;
+      sharedRetryAt = Date.now() + Math.min(15 * 60_000, 60_000 * 2 ** sharedFailures);
+      sharedFailures = Math.min(4, sharedFailures + 1);
+      armSharedRecovery();
+    });
+  }
   function restorePendingStarts() {
-    if (counter || navigator.onLine === false || retryAt > Date.now()) return;
+    if (counter || navigator.onLine === false || document.visibilityState === 'hidden') return;
+    if (Math.max(retryAt, sharedRetryAt) > Date.now()) {
+      if (sharedPendingProof) armSharedRecovery();
+      return;
+    }
+    if (sharedPendingProof) { resumeSharedCounter(true); return; }
     try {
-      let pending = localStorage.getItem('chameleonjp-lab:play-start-batch-used:v2') === '1';
-      for (let i = 0; !pending && i < localStorage.length; i++) {
+      const priorUse = localStorage.getItem('chameleonjp-lab:play-start-batch-used:v2') === '1';
+      let pending = false;
+      // Keep the historical fast path. On a failed marker-only resume, no timer
+      // is created unless a later discovery identifies a real pending receipt.
+      for (let i = 0; !priorUse && !pending && i < localStorage.length; i++) {
         const key = localStorage.key(i);
         pending = key?.startsWith('chameleonjp-lab:play-start:v1:')
           || key?.startsWith('chameleonjp-lab:play-start-retained:v2:')
           || key?.startsWith('chameleonjp-lab:play-start-batch-ingress:v2:');
       }
-      if (pending) { void loadCounter().catch(() => {}); return; }
+      if (priorUse || pending) { resumeSharedCounter(pending); return; }
     } catch (_) { /* The durable journal may still be readable. */ }
     pendingStartProbe ??= hasPendingPlayStartJournal()
       .then(found => {
-        if (found && !counter && navigator.onLine !== false && retryAt <= Date.now()) return loadCounter();
+        if (!found || counter) return;
+        sharedPendingProof = true;
+        if (navigator.onLine === false || document.visibilityState === 'hidden') return;
+        if (Math.max(retryAt, sharedRetryAt) > Date.now()) armSharedRecovery();
+        else resumeSharedCounter(true);
       }).catch(() => {}).finally(() => { pendingStartProbe = undefined; });
   }
 
