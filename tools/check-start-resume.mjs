@@ -279,7 +279,7 @@ test('a readable local store that fails partway through must be re-read before h
  const local=new Map([[v1+stable,row(stable)],[v2+stable,row(stable,'default')]]);
  let interrupt=true;
  const sandbox={
-   backupWrites:new Map(),bufferedStarts:new Map(),preStartPrefix:v1,preBatchPrefix:v2,slug,
+   backupWrites:new Map(),bufferedStarts:new Map(),knownPendingStart:false,preStartPrefix:v1,preBatchPrefix:v2,slug,
    localStorage:{get length(){return local.size},key:i=>[...local.keys()][i],getItem:k=>{
     if(interrupt&&k===v2+stable) throw Error('fixture local snapshot interrupted');
     return local.get(k)??null;
@@ -287,9 +287,105 @@ test('a readable local store that fails partway through must be re-read before h
    backup:{list:async()=>[{key:v2+other,raw:row(other,'default')}]},
    journalUuid:/^[0-9a-f-]{36}$/i,
  };
- assert.deepEqual(Array.from(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox)),[]);
+ assert.equal(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox),null);
+ assert.equal(sandbox.knownPendingStart,true);
  interrupt=false;
  const after=await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox);
  assert.deepEqual(Array.from(after,({row})=>row.id),[other]);
  assert.equal(local.size,2);
+});
+
+test('a pending start retries without a lifecycle event after an import failure', async () => {
+ const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
+ const raw=JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42});
+ const values=new Map([[key,raw]]), imports=[], deliveries=[], timers=new Map();
+ let now=100_000, seq=0, ready=false;
+ const events=new Map(), add=(type,fn)=>events.set(type,fn);
+ const sandbox={
+  location:{origin:'https://chameleonjp-lab.github.io',search:''},
+  navigator:{onLine:true}, window:{addEventListener:add},
+  document:{addEventListener:add,visibilityState:'visible'}, Date:{now:()=>now},
+  setTimeout(fn,delay){const id=++seq;timers.set(id,{fn,due:now+delay});return id;},
+  clearTimeout(id){timers.delete(id);}, crypto:{randomUUID:()=>stable},
+  localStorage:{get length(){return values.size;},key:i=>[...values.keys()][i],
+    getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},
+  async loadFixtureModule(url){imports.push(url);if(!ready)throw Error('isolated outage');
+   return {recordPlayStart:Object.assign(()=>{},{batchOnlyProtocol:1,durable:async(_,x)=>{deliveries.push(x);return true;}})};
+  },fetch:()=>assert.fail('unexpected RPC'),
+ };
+ const drain=()=>new Promise(r=>setImmediate(r));
+ vm.runInNewContext(source,sandbox);await drain();
+ assert.equal(imports.length,1);
+ assert.equal(values.get(key),raw);
+ assert.equal(timers.size,1);
+ const due=[...timers.values()][0].due;
+ assert.ok(due>=now+60_000);
+ ready=true;events.get('pageshow')();await drain();
+ assert.equal(imports.length,1,'lifecycle cannot skip the wait');
+ now=due;
+ for(const [id,timer] of timers){timers.delete(id);timer.fn();}
+ await drain();
+ assert.equal(imports.length,2);
+ assert.notEqual(imports[0],imports[1]);
+ assert.deepEqual(deliveries.map(x=>[x.id,x.startedAt]),[[stable,42]]);
+ assert.equal(values.has(key),false);
+ assert.equal(timers.size,0);
+});
+
+test('a readable pending start survives temporary backup failure and retries without events',async()=>{
+ const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
+ const raw=JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42});
+ const values=new Map([[key,raw]]), timers=new Map(), accepted=[];
+ let now=100_000, available=false, next=0, imports=0;
+ const sandbox={
+  window:{addEventListener(){}},document:{addEventListener(){},visibilityState:'visible'},
+  location:{origin:'https://chameleonjp-lab.github.io',search:''},navigator:{onLine:true},
+  Date:{now:()=>now},crypto:{randomUUID:()=>stable},
+  setTimeout(fn,delay){const id=++next;timers.set(id,{fn,due:now+delay});return id;},
+  clearTimeout(id){timers.delete(id);},
+  indexedDB:{open(name){
+   if(available)return indexedDBFor({}).open(name);
+   const req={error:Error('temporary read failure')};queueMicrotask(()=>req.onerror());return req;
+  }},
+  localStorage:{get length(){return values.size;},key:i=>[...values.keys()][i],getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},
+  async loadFixtureModule(){imports++;return {recordPlayStart:Object.assign(()=>{},{batchOnlyProtocol:1,durable:async(_,x)=>{accepted.push([x.id,x.startedAt]);return true;}})};},
+  fetch:()=>assert.fail('unexpected external request'),
+ };
+ const drain=()=>new Promise(r=>setImmediate(r));
+ vm.runInNewContext(source,sandbox);await drain();
+ assert.equal(imports,0);
+ assert.equal(values.get(key),raw);
+ assert.equal(timers.size,1);
+ const [id,wake]=timers.entries().next().value;
+ available=true;now=wake.due;timers.delete(id);wake.fn();await drain();
+ assert.deepEqual(accepted,[[stable,42]]);
+ assert.equal(values.has(key),false);
+ assert.equal(timers.size,0);
+});
+
+test('a failed import retries when only the shared durable journal has a pending start',async()=>{
+ let now=100_000, next=0, ready=false, imports=0;
+ const timers=new Map(),events=new Map(),add=(k,fn)=>events.set(k,fn);
+ const stores={[journal]:{store:'receipts',rows:[{id:stable,slug:'galaxy_shark',mode:'default',time:42,batch:false}]}};
+ let resume=0;
+ const sandbox={
+  window:{addEventListener:add},document:{addEventListener:add,visibilityState:'visible'},
+  location:{origin:'https://chameleonjp-lab.github.io',search:''},navigator:{onLine:true},
+  Date:{now:()=>now},crypto:{randomUUID:()=>stable},indexedDB:indexedDBFor(stores),
+  localStorage:{length:0,getItem:()=>null},
+  setTimeout(fn,delay){const id=++next;timers.set(id,{fn,due:now+delay});return id;},
+  clearTimeout(id){timers.delete(id);},
+  async loadFixtureModule(){imports++;if(!ready)throw Error('isolated module outage');resume++;return {recordPlayStart(){}};},
+  fetch:()=>assert.fail('unexpected external request'),
+ };
+ const drain=()=>new Promise(r=>setImmediate(r));
+ vm.runInNewContext(source,sandbox);await drain();
+ assert.equal(imports,1);
+ assert.equal(timers.size,1);
+ const [id,job]=timers.entries().next().value;
+ assert.ok(job.due-now>=60_000);
+ ready=true;events.get('online')();await drain();
+ assert.equal(imports,1);
+ now=job.due;timers.delete(id);job.fn();await drain();
+ assert.equal(imports,2);assert.equal(resume,1);assert.equal(timers.size,0);
 });

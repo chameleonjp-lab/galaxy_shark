@@ -22,8 +22,8 @@
     const url = attempt === 0 ? path : path + '?galaxy-reopen=' + attempt;
     counter = import(url).catch(error => {
       counter = null;
-      // Failed imports can stay cached for this document. Only lifecycle or
-      // new starts schedule a fresh import; there is no polling loop.
+      // Failed imports can stay cached for this document. The next
+      // eligible attempt needs a fresh module URL.
       counterAttempts = attempt + 1;
       throw error;
     });
@@ -81,22 +81,62 @@
       &&row.total>row.ack&&!row.terminal);
   }
 
-  let pendingStartProbe;
+  let pendingStartProbe, sharedRecoveryTimer, sharedRetryAt = 0, sharedFailures = 0, sharedPendingProof = false;
+  function armSharedRecovery() {
+    if (typeof setTimeout !== 'function' || sharedRecoveryTimer !== undefined ||
+        navigator.onLine === false || document.visibilityState === 'hidden') return;
+    sharedRecoveryTimer = setTimeout(() => {
+      sharedRecoveryTimer = undefined;
+      restorePendingStarts();
+    }, Math.max(0, Math.max(sharedRetryAt, retryAt) - Date.now()));
+  }
+  function resumeSharedCounter(provenPending) {
+    sharedPendingProof ||= provenPending;
+    void loadCounter().then(() => {
+      sharedPendingProof = false;
+      sharedRetryAt = sharedFailures = 0;
+      if (sharedRecoveryTimer !== undefined) {
+        clearTimeout(sharedRecoveryTimer);
+        sharedRecoveryTimer = undefined;
+      }
+    }).catch(async () => {
+      // A historic marker alone does not warrant repeat requests. Recheck
+      // the stored journal before scheduling another network attempt.
+      if (typeof setTimeout !== 'function') return;
+      if (!sharedPendingProof) sharedPendingProof = !!await hasPendingPlayStartJournal().catch(() => false);
+      if (!sharedPendingProof || counter) return;
+      sharedRetryAt = Date.now() + Math.min(15 * 60_000, 60_000 * 2 ** sharedFailures);
+      sharedFailures = Math.min(4, sharedFailures + 1);
+      armSharedRecovery();
+    });
+  }
   function restorePendingStarts() {
-    if (counter || navigator.onLine === false) return;
+    if (counter || navigator.onLine === false || document.visibilityState === 'hidden') return;
+    if (Math.max(retryAt, sharedRetryAt) > Date.now()) {
+      if (sharedPendingProof) armSharedRecovery();
+      return;
+    }
+    if (sharedPendingProof) { resumeSharedCounter(true); return; }
     try {
-      let pending = localStorage.getItem('chameleonjp-lab:play-start-batch-used:v2') === '1';
-      for (let i = 0; !pending && i < localStorage.length; i++) {
+      const priorUse = localStorage.getItem('chameleonjp-lab:play-start-batch-used:v2') === '1';
+      let pending = false;
+      // Keep the historical fast path. On a failed marker-only resume, no timer
+      // is created unless a later discovery identifies a real pending receipt.
+      for (let i = 0; !priorUse && !pending && i < localStorage.length; i++) {
         const key = localStorage.key(i);
         pending = key?.startsWith('chameleonjp-lab:play-start:v1:')
           || key?.startsWith('chameleonjp-lab:play-start-retained:v2:')
           || key?.startsWith('chameleonjp-lab:play-start-batch-ingress:v2:');
       }
-      if (pending) { void loadCounter().catch(() => {}); return; }
+      if (priorUse || pending) { resumeSharedCounter(pending); return; }
     } catch (_) { /* The durable journal may still be readable. */ }
     pendingStartProbe ??= hasPendingPlayStartJournal()
       .then(found => {
-        if (found && !counter && navigator.onLine !== false) return loadCounter();
+        if (!found || counter) return;
+        sharedPendingProof = true;
+        if (navigator.onLine === false || document.visibilityState === 'hidden') return;
+        if (Math.max(retryAt, sharedRetryAt) > Date.now()) armSharedRecovery();
+        else resumeSharedCounter(true);
       }).catch(() => {}).finally(() => { pendingStartProbe = undefined; });
   }
 
@@ -173,6 +213,29 @@
 
   const backup = createStartBackup(globalThis, slug);
   let handingOff, dirty = false;
+  let retryTimer, retryAt = 0, retryFailures = 0, knownPendingStart = false;
+  function armStartRetry() {
+    if (typeof setTimeout !== 'function' || retryTimer !== undefined ||
+        navigator.onLine === false || document.visibilityState === 'hidden') return;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      void handOffStarts();
+    }, Math.max(0, retryAt - Date.now()));
+  }
+  function deferStartHandoff(progressed = false) {
+    if (typeof setTimeout !== 'function') return;
+    if (progressed) retryFailures = 0;
+    retryAt = Date.now() + Math.min(15 * 60_000, 60_000 * 2 ** retryFailures);
+    retryFailures = Math.min(4, retryFailures + 1);
+    armStartRetry();
+  }
+  function resetStartRetry() {
+    retryAt = retryFailures = 0;
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+  }
 
   function saveBufferedStarts() {
     for (const [key, raw] of bufferedStarts) {
@@ -200,6 +263,18 @@
         queue.delete(key);
       }
     }
+    function unreadable() {
+      knownPendingStart ||= [...queue].some(([key, raw]) => {
+        try {
+          const row = JSON.parse(raw);
+          return row?.slug === slug && journalUuid.test(row.id) &&
+            Number.isSafeInteger(row.startedAt) && row.startedAt >= 0 &&
+            (key === preStartPrefix + row.id ||
+             (key === preBatchPrefix + row.id && row.mode === 'default'));
+        } catch { return false; }
+      });
+      return null;
+    }
     let storage;
     try { storage = globalThis.localStorage; } catch { /* IDB-only environment. */ }
     if (storage) {
@@ -209,7 +284,7 @@
           if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
           remember(key, storage.getItem(key));
         }
-      } catch { return []; } // An incomplete enumeration can hide the alternate route.
+      } catch { return unreadable(); } // An incomplete enumeration can hide the alternate route.
     }
     if (backup) {
       try {
@@ -218,7 +293,7 @@
         }
       } catch {
         // The unread backup may own this ID on the other route; keep both copies.
-        return [];
+        return unreadable();
       }
     }
     return [...queue].flatMap(([key, raw]) => {
@@ -238,29 +313,48 @@
     if (!canSubmit) return;
     saveBufferedStarts();
     if (handingOff) { dirty = true; return handingOff; }
-    if (navigator.onLine === false) return;
+    if (navigator.onLine === false || document.visibilityState === 'hidden') return;
+    if (retryAt > Date.now()) { armStartRetry(); return; }
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     handingOff = (async () => {
       do {
         dirty = false;
         const queued = await queuedStarts();
-        if (!queued.length || navigator.onLine === false) break;
-        const {recordPlayStart} = await loadCounter();
+        if (navigator.onLine === false || document.visibilityState === 'hidden') break;
+        if (queued === null) {
+          if (knownPendingStart) deferStartHandoff();
+          break;
+        }
+        knownPendingStart = queued.length > 0;
+        if (!knownPendingStart) { resetStartRetry(); break; }
+        let recordPlayStart;
+        try { ({recordPlayStart} = await loadCounter()); }
+        catch { deferStartHandoff(); break; }
         if (recordPlayStart?.batchOnlyProtocol !== 1 || typeof recordPlayStart.durable !== 'function') {
           counter = null;
           counterAttempts += 1;
+          deferStartHandoff();
           break;
         }
+        let deferred = false, progressed = false;
         for (const {key, raw, row, batch} of queued) {
           try {
             const accepted = await recordPlayStart.durable(slug, batch
               ? {id:row.id, startedAt:row.startedAt, mode:row.mode, requireBatch:true}
               : {id:row.id, startedAt:row.startedAt, legacyOwned:true});
-            if (accepted !== true) continue;
+            if (accepted !== true) { deferred = true; continue; }
+            progressed = true;
             if (bufferedStarts.get(key) === raw) bufferedStarts.delete(key);
             if (backup) await backup.removeIfEqual(key, raw).catch(() => {});
             if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
-          } catch { /* Leave this receipt queued and try independent receipts. */ }
+          } catch { deferred = true; /* Keep this receipt and try independent ones. */ }
         }
+        if (deferred) { deferStartHandoff(progressed); break; }
+        knownPendingStart = false;
+        resetStartRetry();
       } while (dirty);
     })().catch(() => {}).finally(() => { handingOff = undefined; });
     return handingOff;
