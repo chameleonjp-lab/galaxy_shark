@@ -22,8 +22,8 @@
     const url = attempt === 0 ? path : path + '?galaxy-reopen=' + attempt;
     counter = import(url).catch(error => {
       counter = null;
-      // Failed imports can stay cached for this document. Only lifecycle or
-      // new starts schedule a fresh import; there is no polling loop.
+      // Failed imports can stay cached for this document. The next
+      // eligible attempt needs a fresh module URL.
       counterAttempts = attempt + 1;
       throw error;
     });
@@ -173,6 +173,29 @@
 
   const backup = createStartBackup(globalThis, slug);
   let handingOff, dirty = false;
+  let retryTimer, retryAt = 0, retryFailures = 0;
+  function armStartRetry() {
+    if (typeof setTimeout !== 'function' || retryTimer !== undefined ||
+        navigator.onLine === false || document.visibilityState === 'hidden') return;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      void handOffStarts();
+    }, Math.max(0, retryAt - Date.now()));
+  }
+  function deferStartHandoff(progressed = false) {
+    if (typeof setTimeout !== 'function') return;
+    if (progressed) retryFailures = 0;
+    retryAt = Date.now() + Math.min(15 * 60_000, 60_000 * 2 ** retryFailures);
+    retryFailures = Math.min(4, retryFailures + 1);
+    armStartRetry();
+  }
+  function resetStartRetry() {
+    retryAt = retryFailures = 0;
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+  }
 
   function saveBufferedStarts() {
     for (const [key, raw] of bufferedStarts) {
@@ -238,29 +261,42 @@
     if (!canSubmit) return;
     saveBufferedStarts();
     if (handingOff) { dirty = true; return handingOff; }
-    if (navigator.onLine === false) return;
+    if (navigator.onLine === false || document.visibilityState === 'hidden') return;
+    if (retryAt > Date.now()) { armStartRetry(); return; }
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
     handingOff = (async () => {
       do {
         dirty = false;
         const queued = await queuedStarts();
-        if (!queued.length || navigator.onLine === false) break;
-        const {recordPlayStart} = await loadCounter();
+        if (navigator.onLine === false || document.visibilityState === 'hidden') break;
+        if (!queued.length) { resetStartRetry(); break; }
+        let recordPlayStart;
+        try { ({recordPlayStart} = await loadCounter()); }
+        catch { deferStartHandoff(); break; }
         if (recordPlayStart?.batchOnlyProtocol !== 1 || typeof recordPlayStart.durable !== 'function') {
           counter = null;
           counterAttempts += 1;
+          deferStartHandoff();
           break;
         }
+        let deferred = false, progressed = false;
         for (const {key, raw, row, batch} of queued) {
           try {
             const accepted = await recordPlayStart.durable(slug, batch
               ? {id:row.id, startedAt:row.startedAt, mode:row.mode, requireBatch:true}
               : {id:row.id, startedAt:row.startedAt, legacyOwned:true});
-            if (accepted !== true) continue;
+            if (accepted !== true) { deferred = true; continue; }
+            progressed = true;
             if (bufferedStarts.get(key) === raw) bufferedStarts.delete(key);
             if (backup) await backup.removeIfEqual(key, raw).catch(() => {});
             if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
-          } catch { /* Leave this receipt queued and try independent receipts. */ }
+          } catch { deferred = true; /* Keep this receipt and try independent ones. */ }
         }
+        if (deferred) { deferStartHandoff(progressed); break; }
+        resetStartRetry();
       } while (dirty);
     })().catch(() => {}).finally(() => { handingOff = undefined; });
     return handingOff;
