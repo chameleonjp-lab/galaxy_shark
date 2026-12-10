@@ -293,3 +293,40 @@ test('a readable local store that fails partway through must be re-read before h
  assert.deepEqual(Array.from(after,({row})=>row.id),[other]);
  assert.equal(local.size,2);
 });
+
+test('a pending start retries without a lifecycle event after an import failure', async () => {
+ const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
+ const raw=JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42});
+ const values=new Map([[key,raw]]), imports=[], deliveries=[], timers=new Map();
+ let now=100_000, seq=0, ready=false;
+ const events=new Map(), add=(type,fn)=>events.set(type,fn);
+ const sandbox={
+  location:{origin:'https://chameleonjp-lab.github.io',search:''},
+  navigator:{onLine:true}, window:{addEventListener:add},
+  document:{addEventListener:add,visibilityState:'visible'}, Date:{now:()=>now},
+  setTimeout(fn,delay){const id=++seq;timers.set(id,{fn,due:now+delay});return id;},
+  clearTimeout(id){timers.delete(id);}, crypto:{randomUUID:()=>stable},
+  localStorage:{get length(){return values.size;},key:i=>[...values.keys()][i],
+    getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},
+  async loadFixtureModule(url){imports.push(url);if(!ready)throw Error('isolated outage');
+   return {recordPlayStart:Object.assign(()=>{},{batchOnlyProtocol:1,durable:async(_,x)=>{deliveries.push(x);return true;}})};
+  },fetch:()=>assert.fail('unexpected RPC'),
+ };
+ const drain=()=>new Promise(r=>setImmediate(r));
+ vm.runInNewContext(source,sandbox);await drain();
+ assert.equal(imports.length,1);
+ assert.equal(values.get(key),raw);
+ assert.equal(timers.size,1);
+ const due=[...timers.values()][0].due;
+ assert.ok(due>=now+60_000);
+ ready=true;events.get('pageshow')();await drain();
+ assert.equal(imports.length,1,'lifecycle cannot skip the wait');
+ now=due;
+ for(const [id,timer] of timers){timers.delete(id);timer.fn();}
+ await drain();
+ assert.equal(imports.length,2);
+ assert.notEqual(imports[0],imports[1]);
+ assert.deepEqual(deliveries.map(x=>[x.id,x.startedAt]),[[stable,42]]);
+ assert.equal(values.has(key),false);
+ assert.equal(timers.size,0);
+});
