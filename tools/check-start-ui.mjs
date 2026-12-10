@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { extname, resolve } from 'node:path';
+const {chromium, webkit} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const engine = process.argv[2] || 'chromium';
+const official = 'https://chameleonjp-lab.github.io/galaxy_shark/';
+const prefix = 'chameleonjp-lab:pre-client-start:v1:galaxy_shark:';
+const mime = {'.html':'text/html','.js':'text/javascript','.mjs':'text/javascript','.css':'text/css','.jpg':'image/jpeg','.json':'application/json'};
+async function until(check, message) {
+  for(let i=0;i<200;i++) {
+    const value = await check();
+    if(value) return value;
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  assert.fail(message);
+}
+const browser = await {chromium,webkit}[engine].launch(engine==='chromium'?{
+  ...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{}),
+  args:['--no-sandbox','--enable-unsafe-swiftshader','--use-angle=swiftshader'],
+}:{});
+try {
+  const ctx = await browser.newContext({serviceWorkers:'block',locale:'ja-JP',viewport:{width:402,height:700}});
+  let counterOnline = false, imports = 0;
+  const unexpected = [];
+  await ctx.addInitScript(()=>{window.seen = [];});
+  await ctx.route('**/*', async r=>{
+    const u=new URL(r.request().url());
+    if(u.href.startsWith(official)) {
+      const path=resolve(decodeURIComponent(u.pathname.slice('/galaxy_shark/'.length))||'index.html');
+      if(!path.startsWith(process.cwd()+'/')) return r.abort();
+      try {return await r.fulfill({body:await readFile(path),contentType:mime[extname(path)]||'application/octet-stream'});}
+      catch {return r.fulfill({status:404});}
+    }
+    if(u.origin==='https://chameleonjp-lab.github.io'&&u.pathname==='/chameleonjp_lab/play-start.js') {
+      imports++;
+      return counterOnline ? r.fulfill({contentType:'text/javascript',body:
+        'export function recordPlayStart(){throw Error("unexpected direct call")}\nrecordPlayStart.batchOnlyProtocol=1;\nrecordPlayStart.durable=async(s,o)=>{window.seen.push([s,o]);return true;};'
+      }) : r.fulfill({status:503,body:'counter unavailable'});
+    }
+    if(u.hostname==='mlpnjgezrnhdxsxolyzj.supabase.co') {
+      if(u.pathname.endsWith('/get_game_play_stats')) return r.fulfill({json:[{total_play_count:0}]});
+      unexpected.push(u.pathname);
+    }
+    return r.abort();
+  });
+  const rows = page=>page.evaluate(p=>Object.entries(localStorage).filter(([k])=>k.startsWith(p)).map(([,v])=>JSON.parse(v)),prefix);
+  const first=await ctx.newPage();
+  await first.goto(official);
+  await first.locator('#play-btn').waitFor();
+  assert.deepEqual(await rows(first),[]);
+  assert.equal(imports,0,'a title screen did not attempt a start import');
+  await first.locator('#play-btn').click();
+  await first.locator('#hud.active').waitFor();
+  const [start]=await until(async()=>{const v=await rows(first);return v.length===1&&v;},'real play did not create exactly one start');
+  await until(()=>imports===1,'handoff outage was not observed');
+  await first.keyboard.press('Escape');
+  await first.locator('#pause-overlay.active').waitFor();
+  assert.deepEqual(await rows(first),[start],'pausing does not start another game');
+  await first.keyboard.press('Escape');
+  assert.deepEqual(await rows(first),[start],'resuming does not start another game');
+  await first.close();
+  counterOnline=true;
+  const next=await ctx.newPage();
+  await next.goto(official);
+  await until(()=>next.evaluate(()=>window.seen.length===1),'reopening did not hand off the original start');
+  assert.deepEqual(await next.evaluate(()=>window.seen),[['galaxy_shark',{id:start.id,startedAt:start.startedAt,legacyOwned:true}]]);
+  await until(async()=>(await rows(next)).length===0,'accepted start did not get cleared');
+  assert.deepEqual(unexpected,[],'anonymous play cannot send a named score or start update to the mock API');
+  console.log(engine+': game start saved once and recovered with original ID/time after closing during a module outage');
+} finally {
+  await browser.close();
+}
