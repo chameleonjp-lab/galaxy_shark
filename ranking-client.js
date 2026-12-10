@@ -83,7 +83,7 @@
 
   let pendingStartProbe;
   function restorePendingStarts() {
-    if (counter || navigator.onLine === false) return;
+    if (counter || navigator.onLine === false || retryAt > Date.now()) return;
     try {
       let pending = localStorage.getItem('chameleonjp-lab:play-start-batch-used:v2') === '1';
       for (let i = 0; !pending && i < localStorage.length; i++) {
@@ -96,7 +96,7 @@
     } catch (_) { /* The durable journal may still be readable. */ }
     pendingStartProbe ??= hasPendingPlayStartJournal()
       .then(found => {
-        if (found && !counter && navigator.onLine !== false) return loadCounter();
+        if (found && !counter && navigator.onLine !== false && retryAt <= Date.now()) return loadCounter();
       }).catch(() => {}).finally(() => { pendingStartProbe = undefined; });
   }
 
@@ -173,7 +173,7 @@
 
   const backup = createStartBackup(globalThis, slug);
   let handingOff, dirty = false;
-  let retryTimer, retryAt = 0, retryFailures = 0;
+  let retryTimer, retryAt = 0, retryFailures = 0, knownPendingStart = false;
   function armStartRetry() {
     if (typeof setTimeout !== 'function' || retryTimer !== undefined ||
         navigator.onLine === false || document.visibilityState === 'hidden') return;
@@ -223,6 +223,18 @@
         queue.delete(key);
       }
     }
+    function unreadable() {
+      knownPendingStart ||= [...queue].some(([key, raw]) => {
+        try {
+          const row = JSON.parse(raw);
+          return row?.slug === slug && journalUuid.test(row.id) &&
+            Number.isSafeInteger(row.startedAt) && row.startedAt >= 0 &&
+            (key === preStartPrefix + row.id ||
+             (key === preBatchPrefix + row.id && row.mode === 'default'));
+        } catch { return false; }
+      });
+      return null;
+    }
     let storage;
     try { storage = globalThis.localStorage; } catch { /* IDB-only environment. */ }
     if (storage) {
@@ -232,7 +244,7 @@
           if (!key?.startsWith(preStartPrefix) && !key?.startsWith(preBatchPrefix)) continue;
           remember(key, storage.getItem(key));
         }
-      } catch { return []; } // An incomplete enumeration can hide the alternate route.
+      } catch { return unreadable(); } // An incomplete enumeration can hide the alternate route.
     }
     if (backup) {
       try {
@@ -241,7 +253,7 @@
         }
       } catch {
         // The unread backup may own this ID on the other route; keep both copies.
-        return [];
+        return unreadable();
       }
     }
     return [...queue].flatMap(([key, raw]) => {
@@ -272,7 +284,12 @@
         dirty = false;
         const queued = await queuedStarts();
         if (navigator.onLine === false || document.visibilityState === 'hidden') break;
-        if (!queued.length) { resetStartRetry(); break; }
+        if (queued === null) {
+          if (knownPendingStart) deferStartHandoff();
+          break;
+        }
+        knownPendingStart = queued.length > 0;
+        if (!knownPendingStart) { resetStartRetry(); break; }
         let recordPlayStart;
         try { ({recordPlayStart} = await loadCounter()); }
         catch { deferStartHandoff(); break; }
@@ -296,6 +313,7 @@
           } catch { deferred = true; /* Keep this receipt and try independent ones. */ }
         }
         if (deferred) { deferStartHandoff(progressed); break; }
+        knownPendingStart = false;
         resetStartRetry();
       } while (dirty);
     })().catch(() => {}).finally(() => { handingOff = undefined; });
