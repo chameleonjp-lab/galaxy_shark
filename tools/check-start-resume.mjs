@@ -362,3 +362,30 @@ test('a readable pending start survives temporary backup failure and retries wit
  assert.equal(values.has(key),false);
  assert.equal(timers.size,0);
 });
+
+test('a failed import retries when only the shared durable journal has a pending start',async()=>{
+ let now=100_000, next=0, ready=false, imports=0;
+ const timers=new Map(),events=new Map(),add=(k,fn)=>events.set(k,fn);
+ const stores={[journal]:{store:'receipts',rows:[{id:stable,slug:'galaxy_shark',mode:'default',time:42,batch:false}]}};
+ let resume=0;
+ const sandbox={
+  window:{addEventListener:add},document:{addEventListener:add,visibilityState:'visible'},
+  location:{origin:'https://chameleonjp-lab.github.io',search:''},navigator:{onLine:true},
+  Date:{now:()=>now},crypto:{randomUUID:()=>stable},indexedDB:indexedDBFor(stores),
+  localStorage:{length:0,getItem:()=>null},
+  setTimeout(fn,delay){const id=++next;timers.set(id,{fn,due:now+delay});return id;},
+  clearTimeout(id){timers.delete(id);},
+  async loadFixtureModule(){imports++;if(!ready)throw Error('isolated module outage');resume++;return {recordPlayStart(){}};},
+  fetch:()=>assert.fail('unexpected external request'),
+ };
+ const drain=()=>new Promise(r=>setImmediate(r));
+ vm.runInNewContext(source,sandbox);await drain();
+ assert.equal(imports,1);
+ assert.equal(timers.size,1);
+ const [id,job]=timers.entries().next().value;
+ assert.ok(job.due-now>=60_000);
+ ready=true;events.get('online')();await drain();
+ assert.equal(imports,1);
+ now=job.due;timers.delete(id);job.fn();await drain();
+ assert.equal(imports,2);assert.equal(resume,1);assert.equal(timers.size,0);
+});
