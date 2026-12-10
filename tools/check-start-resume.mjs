@@ -279,7 +279,7 @@ test('a readable local store that fails partway through must be re-read before h
  const local=new Map([[v1+stable,row(stable)],[v2+stable,row(stable,'default')]]);
  let interrupt=true;
  const sandbox={
-   backupWrites:new Map(),bufferedStarts:new Map(),preStartPrefix:v1,preBatchPrefix:v2,slug,
+   backupWrites:new Map(),bufferedStarts:new Map(),knownPendingStart:false,preStartPrefix:v1,preBatchPrefix:v2,slug,
    localStorage:{get length(){return local.size},key:i=>[...local.keys()][i],getItem:k=>{
     if(interrupt&&k===v2+stable) throw Error('fixture local snapshot interrupted');
     return local.get(k)??null;
@@ -287,7 +287,8 @@ test('a readable local store that fails partway through must be re-read before h
    backup:{list:async()=>[{key:v2+other,raw:row(other,'default')}]},
    journalUuid:/^[0-9a-f-]{36}$/i,
  };
- assert.deepEqual(Array.from(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox)),[]);
+ assert.equal(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox),null);
+ assert.equal(sandbox.knownPendingStart,true);
  interrupt=false;
  const after=await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox);
  assert.deepEqual(Array.from(after,({row})=>row.id),[other]);
@@ -327,6 +328,37 @@ test('a pending start retries without a lifecycle event after an import failure'
  assert.equal(imports.length,2);
  assert.notEqual(imports[0],imports[1]);
  assert.deepEqual(deliveries.map(x=>[x.id,x.startedAt]),[[stable,42]]);
+ assert.equal(values.has(key),false);
+ assert.equal(timers.size,0);
+});
+
+test('a readable pending start survives temporary backup failure and retries without events',async()=>{
+ const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
+ const raw=JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42});
+ const values=new Map([[key,raw]]), timers=new Map(), accepted=[];
+ let now=100_000, available=false, next=0, imports=0;
+ const sandbox={
+  window:{addEventListener(){}},document:{addEventListener(){},visibilityState:'visible'},
+  location:{origin:'https://chameleonjp-lab.github.io',search:''},navigator:{onLine:true},
+  Date:{now:()=>now},crypto:{randomUUID:()=>stable},
+  setTimeout(fn,delay){const id=++next;timers.set(id,{fn,due:now+delay});return id;},
+  clearTimeout(id){timers.delete(id);},
+  indexedDB:{open(name){
+   if(available)return indexedDBFor({}).open(name);
+   const req={error:Error('temporary read failure')};queueMicrotask(()=>req.onerror());return req;
+  }},
+  localStorage:{get length(){return values.size;},key:i=>[...values.keys()][i],getItem:k=>values.get(k)??null,removeItem:k=>values.delete(k)},
+  async loadFixtureModule(){imports++;return {recordPlayStart:Object.assign(()=>{},{batchOnlyProtocol:1,durable:async(_,x)=>{accepted.push([x.id,x.startedAt]);return true;}})};},
+  fetch:()=>assert.fail('unexpected external request'),
+ };
+ const drain=()=>new Promise(r=>setImmediate(r));
+ vm.runInNewContext(source,sandbox);await drain();
+ assert.equal(imports,0);
+ assert.equal(values.get(key),raw);
+ assert.equal(timers.size,1);
+ const [id,wake]=timers.entries().next().value;
+ available=true;now=wake.due;timers.delete(id);wake.fn();await drain();
+ assert.deepEqual(accepted,[[stable,42]]);
  assert.equal(values.has(key),false);
  assert.equal(timers.size,0);
 });
