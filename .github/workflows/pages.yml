@@ -8,6 +8,7 @@ on:
       - ranking-manifest.json
       - tools/check-x-share.mjs
       - tools/check-start-resume.mjs
+      - tools/check-start-ui.mjs
       - tools/i18n/**
       - vendor/**
       - i18n/**
@@ -27,6 +28,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+      options: --shm-size=1g
     steps:
       - uses: actions/checkout@v6
         with:
@@ -41,6 +45,14 @@ jobs:
           install -Dm644 ogp.jpg _site/ogp.jpg
           install -Dm644 -t _site/vendor vendor/three.min.js vendor/three.LICENSE vendor/fonts.LICENSE
           install -Dm644 -t _site/i18n i18n/*.js
+      - name: Verify play-start retention with the prepared site
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/galaxy-browser" --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.62.1
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/galaxy-browser/node_modules/playwright"
+          cd _site
+          node ../tools/check-start-ui.mjs chromium
+          node ../tools/check-start-ui.mjs webkit
       - uses: actions/upload-pages-artifact@v4
         with:
           path: _site
