@@ -11,7 +11,7 @@
   const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
   const inFlight = new Map();
   const debug = /[?&]debug(=1|=true|&|$)/i.test(location.search);
-  const canSubmit = !debug && location.origin === officialOrigin && typeof globalThis.crypto?.randomUUID === 'function';
+  const canSubmit = !debug && (location.origin === officialOrigin || location.origin === 'https://chameleonjp.com') && typeof globalThis.crypto?.randomUUID === 'function';
   let counter;
   let counterAttempts = 0;
 
