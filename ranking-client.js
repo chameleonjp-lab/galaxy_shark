@@ -155,16 +155,21 @@
     if (!factory) return undefined;
     const databaseName = 'chameleonjp-lab:pre-client-start-backup:v1:' + slug;
     const storeName = 'receipts';
+    let blockedOpen = false;
     const open = create => new Promise((resolve, reject) => {
+      if (blockedOpen) { reject(Error('start backup blocked')); return; }
       const req = create ? factory.open(databaseName, 1) : factory.open(databaseName);
       let blocked = false;
-      req.onblocked = () => { blocked = true; reject(Error('start backup blocked')); };
-      req.onerror = () => reject(req.error);
+      req.onblocked = () => { blocked = blockedOpen = true; reject(Error('start backup blocked')); };
+      req.onerror = () => { if (blocked) blockedOpen = false; reject(req.error); };
       req.onupgradeneeded = () => {
         if (!create) { reject(emptyBackup); req.transaction.abort(); return; }
         if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
       };
-      req.onsuccess = () => { if (blocked) req.result.close(); else resolve(req.result); };
+      req.onsuccess = () => {
+        if (blocked) { blockedOpen = false; req.result.close(); }
+        else resolve(req.result);
+      };
     });
     async function transact(mode, apply, create = false) {
       const db = await open(create);
@@ -214,6 +219,8 @@
   const backup = createStartBackup(globalThis, slug);
   let handingOff, dirty = false;
   let retryTimer, retryAt = 0, retryFailures = 0, knownPendingStart = false;
+  let unknownRechecks = 0;
+  const maxUnknownRechecks = 2;
   function armStartRetry() {
     if (typeof setTimeout !== 'function' || retryTimer !== undefined ||
         navigator.onLine === false || document.visibilityState === 'hidden') return;
@@ -325,9 +332,16 @@
         const queued = await queuedStarts();
         if (navigator.onLine === false || document.visibilityState === 'hidden') break;
         if (queued === null) {
+          // On a clean reload, unreadable storage is not proof of an empty queue.
+          // Give that ambiguity a bounded local retry without importing or sending.
           if (knownPendingStart) deferStartHandoff();
+          else if (unknownRechecks < maxUnknownRechecks) {
+            unknownRechecks += 1;
+            deferStartHandoff();
+          }
           break;
         }
+        unknownRechecks = 0;
         knownPendingStart = queued.length > 0;
         if (!knownPendingStart) { resetStartRetry(); break; }
         let recordPlayStart;
