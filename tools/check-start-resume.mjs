@@ -390,11 +390,12 @@ test('a failed import retries when only the shared durable journal has a pending
  assert.equal(imports,2);assert.equal(resume,1);assert.equal(timers.size,0);
 });
 
-for (const mode of ['restored receipt','restored empty','permanently unreadable','blocked request']) {
+for (const mode of ['restored receipt','restored empty','restored route conflict','permanently unreadable','blocked request']) {
  test('clean reopen with unknown game backup: '+mode, async () => {
   const backupName='chameleonjp-lab:pre-client-start-backup:v1:galaxy_shark';
   const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
-  let raw=mode==='restored receipt'?JSON.stringify({id:stable,slug:'galaxy_shark',startedAt:42}):undefined;
+  const conflicting=mode==='restored route conflict';
+  let raw=mode==='restored receipt'||conflicting?JSON.stringify({id:stable,slug:'galaxy_shark',startedAt:42}):undefined;
   let now=100_000, next=0, available=false, reads=0, imports=0;
   const timers=new Map(), receipts=[];
   const sandbox={
@@ -417,10 +418,14 @@ for (const mode of ['restored receipt','restored empty','permanently unreadable'
      const tx={objectStore:()=>({
       openCursor(){
        const q={};
-       queueMicrotask(()=>{
-        q.result=raw===undefined?null:{key,value:raw,continue(){queueMicrotask(()=>{q.result=null;q.onsuccess();tx.oncomplete();});}};
+       const rows=raw===undefined?[]:[[key,raw]];
+       if(conflicting)rows.push([key.replace(':v1:',':v2:'),JSON.stringify({...JSON.parse(raw),mode:'default'})]);
+       const advance=()=>{
+        const row=rows.shift();
+        q.result=row?{key:row[0],value:row[1],continue(){queueMicrotask(advance);}}:null;
         q.onsuccess();if(q.result===null)tx.oncomplete();
-       });return q;
+       };
+       queueMicrotask(advance);return q;
       },
       get(){const q={result:raw};queueMicrotask(()=>{q.onsuccess();tx.oncomplete();});return q;},
       delete(){raw=undefined;},
@@ -453,7 +458,8 @@ for (const mode of ['restored receipt','restored empty','permanently unreadable'
   }else{
    assert.deepEqual(receipts,[]);
    assert.equal(imports,0);
-   assert.equal(reads,mode==='blocked request'?1:mode==='restored empty'?2:3);
+   assert.equal(reads,mode==='blocked request'?1:available?2:3);
+   if(conflicting)assert.ok(raw,'do not discard either unresolved receipt');
   }
  });
 }
