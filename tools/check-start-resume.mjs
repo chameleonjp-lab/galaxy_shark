@@ -389,3 +389,71 @@ test('a failed import retries when only the shared durable journal has a pending
  now=job.due;timers.delete(id);job.fn();await drain();
  assert.equal(imports,2);assert.equal(resume,1);assert.equal(timers.size,0);
 });
+
+for (const mode of ['restored receipt','restored empty','permanently unreadable','blocked request']) {
+ test('clean reopen with unknown game backup: '+mode, async () => {
+  const backupName='chameleonjp-lab:pre-client-start-backup:v1:galaxy_shark';
+  const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
+  let raw=mode==='restored receipt'?JSON.stringify({id:stable,slug:'galaxy_shark',startedAt:42}):undefined;
+  let now=100_000, next=0, available=false, reads=0, imports=0;
+  const timers=new Map(), receipts=[];
+  const sandbox={
+   window:{addEventListener(){}}, document:{addEventListener(){},visibilityState:'visible'},
+   location:{origin:'https://chameleonjp-lab.github.io',search:''},navigator:{onLine:true},
+   localStorage:{length:0,getItem:()=>null},
+   IDBKeyRange:{bound:()=>({})},
+   Date:{now:()=>now},crypto:{randomUUID:()=>stable},
+   setTimeout(fn,delay){const id=++next;timers.set(id,{fn,due:now+delay});return id;},
+   clearTimeout(id){timers.delete(id);},
+   indexedDB:{open(name){
+    if(name!==backupName)return indexedDBFor({}).open(name);
+    reads++;
+    const request={error:Error('temporary game backup failure')};
+    if(!available){
+     queueMicrotask(()=>mode==='blocked request'?request.onblocked():request.onerror());
+     return request;
+    }
+    request.result={close(){},transaction(){
+     const tx={objectStore:()=>({
+      openCursor(){
+       const q={};
+       queueMicrotask(()=>{
+        q.result=raw===undefined?null:{key,value:raw,continue(){queueMicrotask(()=>{q.result=null;q.onsuccess();tx.oncomplete();});}};
+        q.onsuccess();if(q.result===null)tx.oncomplete();
+       });return q;
+      },
+      get(){const q={result:raw};queueMicrotask(()=>{q.onsuccess();tx.oncomplete();});return q;},
+      delete(){raw=undefined;},
+     })};return tx;
+    }};
+    queueMicrotask(()=>request.onsuccess());return request;
+   }},
+   async loadFixtureModule(){
+    imports++;
+    return {recordPlayStart:Object.assign(()=>assert.fail('non-durable handoff'),{
+     batchOnlyProtocol:1,durable:async(slug,row)=>{receipts.push([slug,JSON.parse(JSON.stringify(row))]);return true;},
+    })};
+   },
+   fetch:()=>assert.fail('unexpected network request'),
+  };
+  const settle=()=>new Promise(r=>setImmediate(r));
+  vm.runInNewContext(source,sandbox);await settle();
+  assert.equal(imports,0,'do not import for an unread game backup');
+  assert.equal(reads,1);
+  assert.equal(timers.size,1,'unread is not empty on a clean reload');
+  available=mode.startsWith('restored');
+  for(let wake=0;timers.size>0&&wake<4;wake++){
+   const [id, timer]=timers.entries().next().value;timers.delete(id);now=timer.due;timer.fn();await settle();
+  }
+  assert.equal(timers.size,0,'local-only retries are bounded');
+  if(mode==='restored receipt'){
+   assert.deepEqual(receipts,[['galaxy_shark',{id:stable,startedAt:42,legacyOwned:true}]]);
+   assert.equal(raw,undefined);
+   assert.equal(imports,1);
+  }else{
+   assert.deepEqual(receipts,[]);
+   assert.equal(imports,0);
+   assert.equal(reads,mode==='blocked request'?1:mode==='restored empty'?2:3);
+  }
+ });
+}
