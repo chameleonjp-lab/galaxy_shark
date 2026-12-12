@@ -241,10 +241,14 @@ for(const deniedGetter of [false,true])test('an unread start backup never silent
    })}),
    fetch:()=>assert.fail('must stay isolated'),
  };
- if(deniedGetter)Object.defineProperty(sandbox,'indexedDB',{get(){
-   if(unavailable)throw Error('fixture access denied');
-   return indexedDB;
- }});
+ if(deniedGetter) {
+   // Use a plain host object: the Node VM global proxy can turn a throwing
+   // getter on the sandbox itself into undefined, unlike a browser Window.
+   sandbox.globalThis={localStorage:sandbox.localStorage,get indexedDB(){
+     if(unavailable)throw Error('fixture access denied');
+     return indexedDB;
+   }};
+ }
  vm.runInNewContext(source,sandbox);
  await new Promise(r=>setImmediate(r));
  assert.deepEqual(seen,[]);
