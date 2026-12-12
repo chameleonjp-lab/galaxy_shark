@@ -244,7 +244,7 @@ for(const deniedGetter of [false,true])test('an unread start backup never silent
  if(deniedGetter) {
    // Use a plain host object: the Node VM global proxy can turn a throwing
    // getter on the sandbox itself into undefined, unlike a browser Window.
-   sandbox.globalThis={localStorage:sandbox.localStorage,get indexedDB(){
+   sandbox.globalThis={crypto:sandbox.crypto,localStorage:sandbox.localStorage,get indexedDB(){
      if(unavailable)throw Error('fixture access denied');
      return indexedDB;
    }};
