@@ -221,7 +221,7 @@ test('staged starts never become legacy, even after the flag is rolled back', as
  assert.equal(entries.get(sibling),'checkpoint');
 });
 
-test('an unread start backup never silently picks one receipt route', async () => {
+for(const deniedGetter of [false,true])test('an unread start backup never silently picks one receipt route (getter denied: '+deniedGetter+')', async () => {
  const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
  const values = new Map([[key,JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42})]]);
  const events = new Map(), seen=[];
@@ -241,6 +241,14 @@ test('an unread start backup never silently picks one receipt route', async () =
    })}),
    fetch:()=>assert.fail('must stay isolated'),
  };
+ if(deniedGetter) {
+   // Use a plain host object: the Node VM global proxy can turn a throwing
+   // getter on the sandbox itself into undefined, unlike a browser Window.
+   sandbox.globalThis={crypto:sandbox.crypto,localStorage:sandbox.localStorage,get indexedDB(){
+     if(unavailable)throw Error('fixture access denied');
+     return indexedDB;
+   }};
+ }
  vm.runInNewContext(source,sandbox);
  await new Promise(r=>setImmediate(r));
  assert.deepEqual(seen,[]);
@@ -262,7 +270,7 @@ test('conflicting copies on one route cannot expose the alternate route', async 
  const x=vm.runInNewContext(readQueue+'\nqueuedStarts()',{
    backupWrites:new Map(),bufferedStarts:new Map([[v1+stable,make(stable,42)]]),preStartPrefix:v1,preBatchPrefix:v2,slug,
    localStorage:{get length(){return local.size},key:i=>[...local.keys()][i],getItem:k=>local.get(k)??null},
-   backup:{list:async()=>[]},
+   getStartBackup:()=>({list:async()=>[]}),
    journalUuid:/^[0-9a-f-]{36}$/i,
  });
  const out=await x;
@@ -284,7 +292,7 @@ test('a readable local store that fails partway through must be re-read before h
     if(interrupt&&k===v2+stable) throw Error('fixture local snapshot interrupted');
     return local.get(k)??null;
    }},
-   backup:{list:async()=>[{key:v2+other,raw:row(other,'default')}]},
+   getStartBackup:()=>({list:async()=>[{key:v2+other,raw:row(other,'default')}]}),
    journalUuid:/^[0-9a-f-]{36}$/i,
  };
  assert.equal(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox),null);
