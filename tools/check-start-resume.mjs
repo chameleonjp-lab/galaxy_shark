@@ -221,7 +221,7 @@ test('staged starts never become legacy, even after the flag is rolled back', as
  assert.equal(entries.get(sibling),'checkpoint');
 });
 
-test('an unread start backup never silently picks one receipt route', async () => {
+for(const deniedGetter of [false,true])test('an unread start backup never silently picks one receipt route (getter denied: '+deniedGetter+')', async () => {
  const key='chameleonjp-lab:pre-client-start:v1:galaxy_shark:'+stable;
  const values = new Map([[key,JSON.stringify({slug:'galaxy_shark',id:stable,startedAt:42})]]);
  const events = new Map(), seen=[];
@@ -241,6 +241,10 @@ test('an unread start backup never silently picks one receipt route', async () =
    })}),
    fetch:()=>assert.fail('must stay isolated'),
  };
+ if(deniedGetter)Object.defineProperty(sandbox,'indexedDB',{get(){
+   if(unavailable)throw Error('fixture access denied');
+   return indexedDB;
+ }});
  vm.runInNewContext(source,sandbox);
  await new Promise(r=>setImmediate(r));
  assert.deepEqual(seen,[]);
