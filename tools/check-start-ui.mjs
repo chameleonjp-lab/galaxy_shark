@@ -40,6 +40,9 @@ try {
     }
     if(u.hostname==='mlpnjgezrnhdxsxolyzj.supabase.co') {
       if(u.pathname.endsWith('/get_game_play_stats')) return r.fulfill({json:[{total_play_count:0}]});
+      // The finished-game share scenario can also load its read-only leaderboard.
+      // Return an empty fixture, and keep blocking every unrecognized RPC.
+      if(u.pathname.endsWith('/lab_ranking_page_v1')) return r.fulfill({json:[]});
       unexpected.push(u.pathname);
     }
     return r.abort();
@@ -153,7 +156,7 @@ try {
   await reopened.goto(official);
   await until(()=>reopened.evaluate(()=>window.seen.length===1),'reopening did not recover the IndexedDB-only receipt');
   assert.deepEqual(await reopened.evaluate(()=>window.seen),[['galaxy_shark',{id:original.id,startedAt:original.startedAt,legacyOwned:true}]]);
-  assert.deepEqual(unexpected,[],'both start recovery scenarios use only the mocked transport');
+  assert.deepEqual(unexpected,[],'neither scenario may attempt a ranking or start write outside the mocked counter');
   console.log(engine+': start recovered after the IndexedDB accessor was initially denied and local writes stayed blocked');
 } finally {
   await browser.close();
