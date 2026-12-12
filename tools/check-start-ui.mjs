@@ -78,6 +78,33 @@ try {
   assert.equal(second.legacyOwned,true);
   assert.deepEqual(unexpected,[],'anonymous play cannot send a named score or start update to the mock API');
   console.log(engine+': game start saved once and recovered with original ID/time after closing during a module outage');
+  // Test the prepared Pages artifact. The source file alone cannot prove that
+  // the image helper was copied to the published directory.
+  assert.equal(await next.evaluate(() => typeof window.GalaxyResultShare?.prepare), 'function',
+    'result-image-share.js must be present and load on the published game page');
+  await next.evaluate(() => {
+    Object.defineProperty(navigator, 'canShare', { configurable: true, value: () => true });
+    Object.defineProperty(navigator, 'share', { configurable: true, value: async data => {
+      window.mockShare = data;
+    }});
+    window.__galaxyShark.showResult(false);
+  });
+  await next.locator('#result-image-fallback [download][href^="blob:"]').waitFor({state:'attached', timeout:10000});
+  await next.locator('#res-share-btn').click();
+  const shared = await next.evaluate(async () => {
+    const {files, text, url} = window.mockShare;
+    return {
+      count: files.length, type: files[0].type,
+      signature: [...new Uint8Array(await files[0].slice(0,8).arrayBuffer())],
+      score: document.querySelector('#res-score').textContent, text, url
+    };
+  });
+  assert.equal(shared.count, 1);
+  assert.equal(shared.type, 'image/png');
+  assert.deepEqual(shared.signature, [137,80,78,71,13,10,26,10]);
+  assert.ok(shared.score && shared.text.includes(shared.score));
+  assert.equal(shared.url, official);
+  console.log(engine+': the packaged game shared a PNG, final score and game URL with the mock share target');
 } finally {
   await browser.close();
 }
