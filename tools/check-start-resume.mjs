@@ -262,7 +262,7 @@ test('conflicting copies on one route cannot expose the alternate route', async 
  const x=vm.runInNewContext(readQueue+'\nqueuedStarts()',{
    backupWrites:new Map(),bufferedStarts:new Map([[v1+stable,make(stable,42)]]),preStartPrefix:v1,preBatchPrefix:v2,slug,
    localStorage:{get length(){return local.size},key:i=>[...local.keys()][i],getItem:k=>local.get(k)??null},
-   backup:{list:async()=>[]},
+   getStartBackup:()=>({list:async()=>[]}),
    journalUuid:/^[0-9a-f-]{36}$/i,
  });
  const out=await x;
@@ -284,7 +284,7 @@ test('a readable local store that fails partway through must be re-read before h
     if(interrupt&&k===v2+stable) throw Error('fixture local snapshot interrupted');
     return local.get(k)??null;
    }},
-   backup:{list:async()=>[{key:v2+other,raw:row(other,'default')}]},
+   getStartBackup:()=>({list:async()=>[{key:v2+other,raw:row(other,'default')}]}),
    journalUuid:/^[0-9a-f-]{36}$/i,
  };
  assert.equal(await vm.runInNewContext(queue+'\nqueuedStarts()',sandbox),null);

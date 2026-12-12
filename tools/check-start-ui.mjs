@@ -105,6 +105,56 @@ try {
   assert.ok(shared.score && shared.text.includes(shared.score));
   assert.equal(shared.url, official);
   console.log(engine+': the packaged game shared a PNG, final score and game URL with the mock share target');
+  await next.close();
+  counterOnline=false;
+  const denied=await ctx.newPage();
+  await denied.addInitScript(p=>{
+    const native=window.indexedDB, nativeSet=Storage.prototype.setItem;
+    window.nativeReceiptDB=native;
+    window.releaseReceiptGetter=false;
+    window.recordedStart=null;
+    Object.defineProperty(window,'indexedDB',{configurable:true,get(){
+      if(!window.releaseReceiptGetter) throw new DOMException('Fixture getter denied','SecurityError');
+      return native;
+    }});
+    Storage.prototype.setItem=function(key,value){
+      if(key.startsWith(p)){
+        window.recordedStart??=JSON.parse(value);
+        throw new DOMException('Fixture local receipt write denied','QuotaExceededError');
+      }
+      return nativeSet.call(this,key,value);
+    };
+  },prefix);
+  await denied.goto(official);
+  await denied.locator('#play-btn').click();
+  await denied.locator('#hud.active').waitFor();
+  const original=await until(()=>denied.evaluate(()=>window.recordedStart),'failed to record the original ID and date on attempted local write');
+  assert.deepEqual(await rows(denied),[]);
+  await denied.evaluate(()=>{
+    window.releaseReceiptGetter=true;
+    window.dispatchEvent(new Event('pageshow'));
+  });
+  const persisted=await until(()=>denied.evaluate(({key,dbName})=>new Promise(done=>{
+    const req=window.nativeReceiptDB.open(dbName);
+    req.onupgradeneeded=()=>{req.transaction.abort();};
+    req.onerror=()=>done(null);
+    req.onsuccess=()=>{
+      const db=req.result;
+      if(!db.objectStoreNames.contains('receipts')){db.close();done(null);return;}
+      const tx=db.transaction('receipts','readonly'), read=tx.objectStore('receipts').get(key);
+      tx.oncomplete=()=>{db.close();done(read.result?JSON.parse(read.result):null);};
+      tx.onabort=()=>{db.close();done(null);};
+    };
+  }),{key:prefix+original.id,dbName:'chameleonjp-lab:pre-client-start-backup:v1:galaxy_shark'}),'restored IndexedDB did not retain the original start before closing');
+  assert.deepEqual(persisted,original);
+  await denied.close();
+  counterOnline=true;
+  const reopened=await ctx.newPage();
+  await reopened.goto(official);
+  await until(()=>reopened.evaluate(()=>window.seen.length===1),'reopening did not recover the IndexedDB-only receipt');
+  assert.deepEqual(await reopened.evaluate(()=>window.seen),[['galaxy_shark',{id:original.id,startedAt:original.startedAt,legacyOwned:true}]]);
+  assert.deepEqual(unexpected,[],'both start recovery scenarios use only the mocked transport');
+  console.log(engine+': start recovered after the IndexedDB accessor was initially denied and local writes stayed blocked');
 } finally {
   await browser.close();
 }

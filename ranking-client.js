@@ -149,10 +149,7 @@
   const backupWrites = new Map();
   const emptyBackup = Symbol('empty start backup');
   // This database contains only fixed start UUIDs/timestamps. No ranking data.
-  function createStartBackup(host, slug) {
-    let factory;
-    try { factory = host.indexedDB; } catch { return undefined; }
-    if (!factory) return undefined;
+  function createStartBackup(host, slug, factory) {
     const databaseName = 'chameleonjp-lab:pre-client-start-backup:v1:' + slug;
     const storeName = 'receipts';
     let blockedOpen = false;
@@ -216,7 +213,15 @@
     };
   }
 
-  const backup = createStartBackup(globalThis, slug);
+  let backup;
+  function getStartBackup() {
+    if (backup) return backup;
+    // A throwing accessor is not evidence that the backup is absent. Try it
+    // again on the next lifecycle signal or queued retry, not just at boot.
+    const factory = globalThis.indexedDB;
+    if (factory) backup = createStartBackup(globalThis, slug, factory);
+    return backup;
+  }
   let handingOff, dirty = false;
   let retryTimer, retryAt = 0, retryFailures = 0, knownPendingStart = false;
   let unknownRechecks = 0;
@@ -250,8 +255,11 @@
         if (localStorage.getItem(key) === null) localStorage.setItem(key, raw);
         if (localStorage.getItem(key) === raw) bufferedStarts.delete(key);
       } catch { /* Keep the same receipt in this tab if storage is unavailable. */ }
-      if (backup && bufferedStarts.has(key) && !backupWrites.has(key)) {
-        const writing = backup.put(key, raw).then(() => {
+      if (bufferedStarts.has(key) && !backupWrites.has(key)) {
+        let current;
+        try { current = getStartBackup(); } catch { /* Keep the original receipt buffered. */ }
+        if (!current) continue;
+        const writing = current.put(key, raw).then(() => {
           if (bufferedStarts.get(key) === raw) bufferedStarts.delete(key);
         }).catch(() => {}).finally(() => backupWrites.delete(key));
         backupWrites.set(key, writing);
@@ -293,15 +301,16 @@
         }
       } catch { return unreadable(); } // An incomplete enumeration can hide the alternate route.
     }
-    if (backup) {
-      try {
-        for (const {key, raw} of await backup.list('chameleonjp-lab:pre-client-start:v')) {
+    try {
+      const current = getStartBackup();
+      if (current) {
+        for (const {key, raw} of await current.list('chameleonjp-lab:pre-client-start:v')) {
           if (key?.startsWith(preStartPrefix) || key?.startsWith(preBatchPrefix)) remember(key, raw);
         }
-      } catch {
-        // The unread backup may own this ID on the other route; keep both copies.
-        return unreadable();
       }
+    } catch {
+      // A denied factory or unreadable journal can hide the alternate route.
+      return unreadable();
     }
     return [...queue].flatMap(([key, raw]) => {
       try {
