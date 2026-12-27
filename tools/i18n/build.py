@@ -39,8 +39,9 @@ for k in keys:
             errors.append(f'{lang}: 空の翻訳: {k[:40]}')
         elif marks(tr) != marks(k):
             errors.append(f'{lang}: 差し込み記号か改行の数が違います: {k[:40]} → {tr[:40]}')
+key_lookup = set(keys) if type(keys) is list and type(rows) is dict and all(type(k) is str for k in keys) and all(type(k) is str for k in rows) else keys
 for k in rows:
-    if k not in keys:
+    if k not in key_lookup:
         errors.append(f'使っていない見出しです（表から消してください）: {k[:60]}')
 
 if errors:
